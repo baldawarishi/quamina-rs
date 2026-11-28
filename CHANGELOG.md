@@ -13,6 +13,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Fixed
 - An event whose field names or matched string values hold invalid UTF-8 is rejected with `QuaminaError::InvalidUtf8`; a loop like `.*` used to skip over a stray byte that stepping through, as `a.*` does, stops on, so the two disagreed
+- A `\u` escape for an unpaired UTF-16 surrogate half is rejected with `QuaminaError::InvalidUtf8`, where a low half used to become invalid UTF-8 bytes and a high half was dropped, along with the escape after it when that wasn't a low half; this departs from Go, which keeps them
 - Deeply nested patterns, regexps and events no longer overflow the stack and abort the process; regexp groups nest without limit, patterns up to `max_pattern_depth`, and events to any depth (ported from Go a4e063e)
 - Match `-0` as zero, so `[0]` matches an event's `-0` and `[-0]` matches `0` (ported from Go 5806547)
 - Reading a regexp's characters takes linear time; each one used to re-validate the rest of the string

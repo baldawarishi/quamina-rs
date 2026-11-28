@@ -4497,3 +4497,22 @@ fn test_invalid_utf8_in_a_skipped_value_is_not_checked() {
         vec!["p"]
     );
 }
+
+#[test]
+fn test_lone_surrogate_escape_in_a_matched_string_is_rejected() {
+    // "\uDC00" decoded to the invalid UTF-8 bytes ED B0 80, which `.*`
+    // skipped over and `a.*` didn't. Unpaired surrogate halves are refused.
+    for re in [".*", "a.*"] {
+        let q = q!("p" => &format!(r#"{{"v": [{{"regexp": "{re}"}}]}}"#));
+        for event in [r#"{"v": "a\uDC00b"}"#, r#"{"v": "a\uD83Db"}"#] {
+            assert!(
+                matches!(
+                    q.matches_for_event(event.as_bytes()),
+                    Err(QuaminaError::InvalidUtf8)
+                ),
+                "{re} on {event}"
+            );
+        }
+        assert_has_match!(q, r#"{"v": "a😀b"}"#, "p");
+    }
+}

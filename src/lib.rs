@@ -840,8 +840,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     ///
     /// Returns [`QuaminaError::InvalidJson`] when `event` is not a valid JSON
     /// object, and [`QuaminaError::InvalidUtf8`] when a field name or a
-    /// string value the patterns look at is not valid UTF-8; values no
-    /// pattern uses are skipped unchecked. If a custom
+    /// string value the patterns look at is not valid UTF-8, or escapes half
+    /// of a UTF-16 surrogate pair on its own; values no pattern uses are
+    /// skipped unchecked. If a custom
     /// [`Flattener`] was configured via the builder, this
     /// method propagates any [`QuaminaError`] its
     /// [`flatten`](flattener::Flattener::flatten) implementation returns.
