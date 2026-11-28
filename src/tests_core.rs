@@ -4423,3 +4423,77 @@ fn test_build_mode_change_refreezes_existing_patterns() {
          applied to a copy",
     );
 }
+
+#[test]
+fn test_invalid_utf8_in_a_matched_string_is_rejected() {
+    // Matching assumes valid UTF-8. A `.*` loop skips ahead to the closing
+    // quote, so it once matched "a\x80b" while `a.*`, stepping byte by byte,
+    // stopped on the stray continuation byte. Such events are now refused.
+    let invalid: [&[u8]; 4] = [b"a\x80b", b"a\xffb", b"a\xc3b", b"a\xed\xb0\x80b"];
+    for mode in [
+        MatcherBuildMode::BuiltForComfort,
+        MatcherBuildMode::BuiltForSpeed,
+    ] {
+        // Negated classes take most of a minute to build under Miri.
+        let regexps: &[&str] = if cfg!(miri) {
+            &[".*", "a.*"]
+        } else {
+            &[".*", "a.*", "[^x]+", "[^x]+b"]
+        };
+        for re in regexps {
+            let mut q = Quamina::new();
+            q.set_matcher_build_mode(mode);
+            q.add_pattern("p", &format!(r#"{{"v": [{{"regexp": "{re}"}}]}}"#))
+                .unwrap();
+            for bytes in invalid {
+                let mut value = br#"{"v": ""#.to_vec();
+                value.extend_from_slice(bytes);
+                value.extend_from_slice(br#""}"#);
+                let mut escaped = value.clone();
+                escaped.splice(8..8, *br"\n");
+                for event in [value, escaped] {
+                    assert!(
+                        matches!(q.matches_for_event(&event), Err(QuaminaError::InvalidUtf8)),
+                        "{mode:?} {re} on {}",
+                        event.escape_ascii()
+                    );
+                }
+            }
+            assert_eq!(
+                q.matches_for_event(r#"{"v": "aé€😀b"}"#.as_bytes())
+                    .unwrap(),
+                vec!["p"],
+                "{mode:?} {re} on valid non-ASCII text"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_invalid_utf8_in_a_field_name_is_rejected() {
+    let q = q!("p" => r#"{"v": ["x"]}"#);
+    for event in [
+        &b"{\"\x80\": 1, \"v\": \"x\"}"[..],
+        b"{\"a\\n\xff\": 1, \"v\": \"x\"}",
+    ] {
+        assert!(
+            matches!(q.matches_for_event(event), Err(QuaminaError::InvalidUtf8)),
+            "{}",
+            event.escape_ascii()
+        );
+    }
+    assert_has_match!(q, r#"{"é": 1, "v": "x"}"#, "p");
+}
+
+#[test]
+fn test_invalid_utf8_in_a_skipped_value_is_not_checked() {
+    // A string value no pattern looks at is skipped without decoding, so
+    // its bytes can't affect a match and aren't checked, as with the rest of
+    // what skipping passes over.
+    let q = q!("p" => r#"{"v": ["x"]}"#);
+    assert_eq!(
+        q.matches_for_event(b"{\"other\": \"\x80\", \"v\": \"x\"}")
+            .unwrap(),
+        vec!["p"]
+    );
+}

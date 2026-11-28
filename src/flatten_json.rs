@@ -750,12 +750,16 @@ impl<'a> FlattenContext<'a, '_> {
         // Skip opening "
         self.step()?;
         let start = self.index;
+        let mut seen = 0u8;
 
         while self.index < self.event.len() {
             let _prev = self.index;
             let ch = self.event[self.index];
+            seen |= ch;
             if ch == b'"' {
-                return Ok(MemberName::Borrowed(&self.event[start..self.index]));
+                let name = &self.event[start..self.index];
+                check_utf8(name, seen)?;
+                return Ok(MemberName::Borrowed(name));
             } else if ch == b'\\' {
                 // Has escapes - need to decode
                 return self.read_member_name_with_escapes(start);
@@ -784,6 +788,7 @@ impl<'a> FlattenContext<'a, '_> {
             let _prev = self.index;
             let ch = self.event[self.index];
             if ch == b'"' {
+                check_utf8(&self.event[start..self.index], 0x80)?;
                 return Ok(MemberName::Owned(name));
             } else if ch == b'\\' {
                 self.index += 1;
@@ -831,11 +836,14 @@ impl<'a> FlattenContext<'a, '_> {
     fn read_string_value(&mut self) -> Result<FieldValue<'a>, FlattenError> {
         let val_start = self.index;
         self.step()?; // skip opening "
+        let mut seen = 0u8;
 
         while self.index < self.event.len() {
             let _prev = self.index;
             let ch = self.event[self.index];
+            seen |= ch;
             if ch == b'"' {
+                check_utf8(&self.event[val_start..self.index], seen)?;
                 return Ok(FieldValue::Borrowed(&self.event[val_start..=self.index]));
             } else if ch == b'\\' {
                 // Has escapes - need to unescape
@@ -865,6 +873,7 @@ impl<'a> FlattenContext<'a, '_> {
             let _prev = self.index;
             let ch = self.event[self.index];
             if ch == b'"' {
+                check_utf8(&self.event[val_start..self.index], 0x80)?;
                 val.push(b'"');
                 return Ok(FieldValue::Owned(val));
             } else if ch == b'\\' {
@@ -1182,6 +1191,19 @@ enum FlattenError {
 impl From<QuaminaError> for FlattenError {
     fn from(e: QuaminaError) -> Self {
         Self::Error(e)
+    }
+}
+
+/// Reject a string's raw bytes, from its opening quote on, if they aren't
+/// valid UTF-8. `seen` is every byte of `raw` or'd together, so all-ASCII strings, the common case, skip
+/// the check. Matching assumes valid UTF-8: skipping ahead through a loop
+/// could otherwise pass over a byte that stepping would stop on.
+#[inline]
+const fn check_utf8(raw: &[u8], seen: u8) -> Result<(), FlattenError> {
+    if seen.is_ascii() || std::str::from_utf8(raw).is_ok() {
+        Ok(())
+    } else {
+        Err(FlattenError::Error(QuaminaError::InvalidUtf8))
     }
 }
 
