@@ -12,6 +12,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - `add_pattern` and `matches_for_event` return the new `QuaminaError::Panicked` instead of panicking, like Go's `recover()` in `AddPattern` and `MatchesForEvent`; a custom flattener's panics still unwind, and a caught match panic empties the lazy DFA caches in case one was mid-update
 
 ### Fixed
+- A pattern field whose name contains a `.`, like `{"a.b": ["x"]}`, matches that field; the dot used to be read as a path separator, so the pattern matched nothing (#231)
 - An event whose field names or matched string values hold invalid UTF-8 is rejected with `QuaminaError::InvalidUtf8`; a loop like `.*` used to skip over a stray byte that stepping through, as `a.*` does, stops on, so the two disagreed
 - A `\u` escape for an unpaired UTF-16 surrogate half is rejected with `QuaminaError::InvalidUtf8`, where a low half used to become invalid UTF-8 bytes and a high half was dropped, along with the escape after it when that wasn't a low half; this departs from Go, which keeps them
 - Deeply nested patterns, regexps and events no longer overflow the stack and abort the process; regexp groups nest without limit, patterns up to `max_pattern_depth`, and events to any depth (ported from Go a4e063e)
