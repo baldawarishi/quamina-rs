@@ -174,10 +174,11 @@ mutants-local *args:
 ai:
     cd {{justfile_directory()}} && claude --dangerously-skip-permissions
 
-# Regenerate the XSD regex catalog the regexp tests check against
+# Regenerate the XSD regex catalog the regexp tests check against, from the
+# latest upstream; review new or changed cases before committing the result
 [group('data')]
 regexp-catalog:
-    curl -sfL https://raw.githubusercontent.com/qt4cg/xslt40-test/91328fbf0fed4a5d2813eb3661808ee53cb961ba/tests/misc/regex-syntax/_regex-syntax-test-set.xml \
+    curl -sfL https://raw.githubusercontent.com/qt4cg/xslt40-test/master/tests/misc/regex-syntax/_regex-syntax-test-set.xml \
         | cargo run --example gen_regexp_catalog -- testdata/regexp-catalog.txt.gz
 
 # Regenerate RE2's exhaustive whole-string results from the local Go install
