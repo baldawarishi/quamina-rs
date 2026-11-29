@@ -168,6 +168,32 @@ fn test_empty_member_name_is_a_path_segment() {
     assert_no_match!(q, r#"{"a": {"x": 1}}"#);
 }
 
+/// A `.` in a member name is part of that name, not a path separator, so
+/// `"a.b"` names one top-level field and never the nested `a` → `b`, as in Go.
+/// Rebuilds and clones replay the segments tree too, so they must agree.
+#[test]
+fn test_dot_in_member_name_is_not_a_separator() {
+    let mut q = Quamina::new();
+    q.add_pattern("dot", r#"{"a.b": ["x"]}"#).unwrap();
+    q.add_pattern("nested", r#"{"c": {"d.e": ["y"]}}"#).unwrap();
+    q.add_pattern("gone", r#"{"z": [1]}"#).unwrap();
+
+    let check = |q: &Quamina<&str>, label: &str| {
+        let m = |event: &str| q.matches_for_event(event.as_bytes()).unwrap();
+        assert_eq!(m(r#"{"a.b": "x"}"#), vec!["dot"], "{label}");
+        assert!(m(r#"{"a": {"b": "x"}}"#).is_empty(), "{label}");
+        assert_eq!(m(r#"{"c": {"d.e": "y"}}"#), vec!["nested"], "{label}");
+        assert!(m(r#"{"c": {"d": {"e": "y"}}}"#).is_empty(), "{label}");
+        assert!(m(r#"{"c.d.e": "y"}"#).is_empty(), "{label}");
+    };
+
+    check(&q, "after add");
+    check(&q.clone(), "after clone");
+    q.delete_patterns(&"gone").unwrap();
+    q.rebuild();
+    check(&q, "after rebuild");
+}
+
 // ============================================================================
 // Array Element Matching Tests
 // ============================================================================

@@ -19,6 +19,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - Reading a regexp's characters takes linear time; each one used to re-validate the rest of the string
 - A lookbehind whose repeats overflow its fixed length is rejected instead of panicking in debug builds
 - Debug-formatting a deeply nested regexp or `SegmentsTree` no longer overflows the stack; output stops after 64 levels
+- A pattern field whose member name holds a `.`, like `{"a.b": ["x"]}`, matches that field as in Go; the `.` used to be read as a path separator, so the pattern matched neither `{"a.b": "x"}` nor `{"a": {"b": "x"}}`
 - A pattern field under an empty top-level member name, like `{"": {"x": [1]}}`, matches that path as in Go instead of the top-level `x`
 - Stop treating a regexp `{1,100}` as `+` and `{0,100}` as `*`, and let `{n,}` match more than 100 repetitions (ported from Go 797e711)
 - Reject events with a literal that runs on, like `trueish`, instead of reading it as `true` (ported from Go 74ba31b)
