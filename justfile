@@ -67,7 +67,7 @@ validate duration="600":
     echo "=== FUZZ ==="
     for target in fuzz_add_pattern fuzz_match_event fuzz_flatten_json fuzz_lifecycle; do
       echo "--- $target ({{duration}}s) ---"
-      cargo +nightly fuzz run "$target" -- -max_total_time={{duration}}
+      cargo +nightly fuzz run "$target" -- -max_total_time={{duration}} -timeout=10
     done
     echo "=== KANI ==="
     cargo kani --output-format terse
@@ -85,7 +85,7 @@ fuzz duration="600":
     set -euo pipefail
     for target in fuzz_add_pattern fuzz_match_event fuzz_flatten_json fuzz_lifecycle; do
       echo "--- $target ({{duration}}s) ---"
-      cargo +nightly fuzz run "$target" -- -max_total_time={{duration}}
+      cargo +nightly fuzz run "$target" -- -max_total_time={{duration}} -timeout=10
     done
 
 # Run Kani proofs only
