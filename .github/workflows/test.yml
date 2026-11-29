@@ -88,14 +88,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
+      # -timeout fails the job on any input that runs over 10s and saves it for
+      # the crash log below. libFuzzer's default is 1200s, past the job timeout,
+      # so a hang would be cancelled with nothing to reproduce it from.
       - name: Fuzz flatten_json (200s)
-        run: cargo +nightly fuzz run fuzz_flatten_json -- -max_total_time=200
+        run: cargo +nightly fuzz run fuzz_flatten_json -- -max_total_time=200 -timeout=10
       - name: Fuzz add_pattern (200s)
-        run: cargo +nightly fuzz run fuzz_add_pattern -- -max_total_time=200
+        run: cargo +nightly fuzz run fuzz_add_pattern -- -max_total_time=200 -timeout=10
       - name: Fuzz match_event (200s)
-        run: cargo +nightly fuzz run fuzz_match_event -- -max_total_time=200
+        run: cargo +nightly fuzz run fuzz_match_event -- -max_total_time=200 -timeout=10
       - name: Fuzz lifecycle (200s)
-        run: cargo +nightly fuzz run fuzz_lifecycle -- -max_total_time=200
+        run: cargo +nightly fuzz run fuzz_lifecycle -- -max_total_time=200 -timeout=10
       - name: Log crash inputs (if any)
         if: failure()
         run: |
