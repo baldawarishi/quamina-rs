@@ -598,18 +598,12 @@ fn test_invalid_utf8_dot_rejection() {
     // JSON with invalid UTF-8 sequences should be rejected
     let q = q!("p1" => r#"{"a": [1]}"#);
 
-    // Create invalid UTF-8 in field name
-    // 0xF0 starts a 4-byte sequence but followed by invalid bytes
+    // 0xF0 starts a 4-byte sequence, but the bytes after it don't continue it.
     let invalid_json = b"{\"a\xF0\x28\x8C\x28\": 1}";
-    let result = q.matches_for_event(invalid_json);
-    // Should either error or safely handle
-    // Go behavior: reject invalid UTF-8 in field names
-    if let Ok(matches) = result {
-        // If it doesn't error, it may or may not match depending on implementation
-        assert!(matches.is_empty() || matches == vec!["p1"]);
-    } else {
-        // Erroring is also acceptable for invalid UTF-8
-    }
+    assert!(matches!(
+        q.matches_for_event(invalid_json),
+        Err(QuaminaError::InvalidUtf8)
+    ));
 }
 
 // ============================================================================

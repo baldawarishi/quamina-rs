@@ -20,9 +20,10 @@ pub mod regexp;
 #[doc(hidden)]
 pub mod segments_tree;
 mod unicode_categories;
+mod unicode_category_tables;
 
 #[cfg(test)]
-mod regexp_samples;
+mod regexp_test_data;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -838,8 +839,10 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # Errors
     ///
     /// Returns [`QuaminaError::InvalidJson`] when `event` is not a valid JSON
-    /// object (encoding issues such as invalid UTF-8 inside strings surface as
-    /// `InvalidJson` from the parser). If a custom
+    /// object, and [`QuaminaError::InvalidUtf8`] when a field name or a
+    /// string value the patterns look at is not valid UTF-8, or escapes half
+    /// of a UTF-16 surrogate pair on its own; values no pattern uses are
+    /// skipped unchecked. If a custom
     /// [`Flattener`] was configured via the builder, this
     /// method propagates any [`QuaminaError`] its
     /// [`flatten`](flattener::Flattener::flatten) implementation returns.
