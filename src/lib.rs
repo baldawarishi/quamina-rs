@@ -801,8 +801,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 
         // Automaton accepted — now commit to bookkeeping state
         for field_path in fields.keys() {
-            let segment_path = field_path.replace('.', "\n");
-            self.segments_tree.add(&segment_path);
+            self.segments_tree.add(field_path);
         }
 
         // If pattern was previously deleted, un-delete it
@@ -947,7 +946,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         let mut segments_tree = SegmentsTree::new();
         for (id, stored) in live {
             for field_path in stored.fields.keys() {
-                segments_tree.add(&field_path.replace('.', "\n"));
+                segments_tree.add(field_path);
             }
             let pattern_fields: Vec<(String, Vec<Matcher>)> = stored
                 .fields
