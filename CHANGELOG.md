@@ -9,6 +9,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 ## [Unreleased]
 
 ### Added
+- `SharedQuamina`, for matching from many threads while another changes patterns: matches read a published snapshot without locking, and `update(|q| ...)` changes patterns through a `&mut Quamina` and publishes once (#227)
 - `add_pattern` and `matches_for_event` return the new `QuaminaError::Panicked` instead of panicking, like Go's `recover()` in `AddPattern` and `MatchesForEvent`; a custom flattener's panics still unwind, and a caught match panic empties the lazy DFA caches in case one was mid-update
 
 ### Fixed
@@ -30,6 +31,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - `~p{..}` and `~P{..}` cover every code point of their Unicode 17.0 general category; `~p{Lu}` missed letters such as `Ā`, and `~p{Cn}` matched nothing
 
 ### Changed
+- The first match after an add refreezes only the matchers the add changed rather than the whole automaton; adding one pattern and then matching is about 20x faster with 2,000 patterns
 - A regexp character class spanning many multi-byte characters, like `[^a]` or `~S`, shares its UTF-8 continuation states, so it builds hundreds of times faster and stays well inside the arena byte budget
 - Commit `Cargo.lock` so local builds, CI, and audits resolve the same dependency versions (#195)
 - `max_pattern_depth` defaults to 10000, Go's JSON nesting limit, up from 256

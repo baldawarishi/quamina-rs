@@ -357,14 +357,14 @@ fn test_rebuild_after_delete() {
     assert_eq!(q.pattern_count(), 2);
 
     // p1 is in deleted set
-    assert!(q.deleted_patterns.contains(&"p1"));
+    assert!(q.matching.deleted_patterns.contains(&"p1"));
 
     // Rebuild should purge deleted patterns
     let purged = q.rebuild();
     assert_eq!(purged, 1);
 
     // After rebuild, deleted set is clear
-    assert!(q.deleted_patterns.is_empty());
+    assert!(q.matching.deleted_patterns.is_empty());
     assert_eq!(q.pattern_count(), 2);
 
     // p2 and p3 still work
@@ -651,7 +651,7 @@ fn test_should_rebuild_boundary() {
     use super::PrunerStats;
 
     // Below threshold: 999 total, high ratio → should NOT rebuild
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
     stats.add_emitted(599);
     stats.add_filtered(400);
     // total = 999, ratio = 400/599 = 0.67 > 0.2, but under minimum
@@ -690,7 +690,7 @@ fn test_should_rebuild_boundary() {
 fn test_pruner_stats_clone() {
     use super::PrunerStats;
 
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
     stats.add_emitted(42);
     stats.add_filtered(17);
 
@@ -2847,7 +2847,7 @@ fn test_flatten_only_untracked_fields_ignored() {
 fn test_pruner_stats_unit_add_and_read() {
     use super::PrunerStats;
 
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
 
     // Initial state: both zero
     assert_eq!(stats.emitted(), 0, "initial emitted must be 0");
@@ -2889,12 +2889,12 @@ fn test_should_rebuild_boundary_cases() {
     use super::PrunerStats;
 
     // No activity → should NOT rebuild
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     assert!(!s.should_rebuild(), "no activity: must not rebuild");
 
     // Below 1000 threshold with high ratio → should NOT rebuild
     // total = 999 < 1000
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(500);
     s.add_filtered(499);
     assert!(
@@ -2904,14 +2904,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Exactly at 1000 threshold with high ratio → SHOULD rebuild
     // total = 1000, ratio = 400/600 = 0.67 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(600);
     s.add_filtered(400);
     assert!(s.should_rebuild(), "total=1000, ratio=0.67: must rebuild");
 
     // Above threshold but low ratio → should NOT rebuild
     // total = 1000, ratio = 100/900 = 0.111 < 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(900);
     s.add_filtered(100);
     assert!(
@@ -2921,7 +2921,7 @@ fn test_should_rebuild_boundary_cases() {
 
     // Ratio exactly 0.2 → should NOT rebuild (strict >)
     // total = 1200, ratio = 200/1000 = 0.2 exactly
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1000);
     s.add_filtered(200);
     assert!(
@@ -2931,14 +2931,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Ratio just above 0.2 → SHOULD rebuild
     // total = 1201, ratio = 201/1000 = 0.201 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1000);
     s.add_filtered(201);
     assert!(s.should_rebuild(), "ratio=0.201 above 0.2: must rebuild");
 
     // emitted == 0 → should NOT rebuild (division by zero guard)
     // total = 1500 but emitted == 0
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_filtered(1500);
     assert!(
         !s.should_rebuild(),
@@ -2947,14 +2947,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Both operands contribute to threshold: 600+500=1100 >= 1000
     // ratio = 500/600 = 0.83 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(600);
     s.add_filtered(500);
     assert!(s.should_rebuild(), "total=1100, ratio=0.83: must rebuild");
 
     // Asymmetric operands: 1+999=1000 >= 1000
     // ratio = 999/1 = 999.0 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1);
     s.add_filtered(999);
     assert!(s.should_rebuild(), "total=1000, emitted=1: must rebuild");
@@ -4452,6 +4452,61 @@ fn test_build_mode_change_refreezes_existing_patterns() {
         "switching back must give the NFA again, the conversion having been \
          applied to a copy",
     );
+}
+
+/// A freeze redoes only the matchers an add changed, so whatever an add
+/// changed has to reach the next match.
+#[test]
+fn test_add_after_a_match_reaches_the_next_match() {
+    let cases = [
+        // The same terminal state gains a match.
+        (r#"{"a": ["x"]}"#, r#"{"a": ["x"]}"#, r#"{"a": "x"}"#),
+        // A value matcher gains a string.
+        (r#"{"a": ["x"]}"#, r#"{"a": ["y"]}"#, r#"{"a": "y"}"#),
+        // A value matcher gains a prefix.
+        (
+            r#"{"a": [{"prefix": "x"}]}"#,
+            r#"{"a": [{"prefix": "y"}]}"#,
+            r#"{"a": "yz"}"#,
+        ),
+        // The root gains a field.
+        (r#"{"a": ["x"]}"#, r#"{"b": ["y"]}"#, r#"{"b": "y"}"#),
+        // The root gains an exists transition.
+        (
+            r#"{"a": [{"exists": true}]}"#,
+            r#"{"b": [{"exists": true}]}"#,
+            r#"{"b": 1}"#,
+        ),
+        // A state below the root gains a field.
+        (
+            r#"{"a": ["x"], "b": ["y"]}"#,
+            r#"{"a": ["x"], "c": ["z"]}"#,
+            r#"{"a": "x", "c": "z"}"#,
+        ),
+    ];
+    for (first, second, event) in cases {
+        let mut q = Quamina::new();
+        q.add_pattern("first", first).unwrap();
+        q.matches_for_event(event.as_bytes()).unwrap();
+        q.add_pattern("second", second).unwrap();
+        let hits = q.matches_for_event(event.as_bytes()).unwrap();
+        assert!(hits.contains(&"second"), "{first} then {second}: {hits:?}");
+    }
+}
+
+#[test]
+fn test_freeze_reuses_matchers_an_add_left_alone() {
+    let mut q = Quamina::new();
+    q.add_pattern("a", r#"{"a": ["x"]}"#).unwrap();
+    q.add_pattern("b", r#"{"b": ["y"]}"#).unwrap();
+    let before = std::sync::Arc::clone(&q.automaton().frozen_root());
+    q.add_pattern("a2", r#"{"a": ["z"]}"#).unwrap();
+    let after = std::sync::Arc::clone(&q.automaton().frozen_root());
+
+    let same =
+        |path: &str| std::sync::Arc::ptr_eq(&before.transitions[path], &after.transitions[path]);
+    assert!(!same("a"), "the matcher the add changed must be refrozen");
+    assert!(same("b"), "the matcher the add left alone must be reused");
 }
 
 #[test]

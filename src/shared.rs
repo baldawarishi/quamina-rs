@@ -1,0 +1,230 @@
+//! A [`Quamina`] that threads can match against while another updates it.
+
+use crate::automaton::FrozenFieldMatcher;
+use crate::{MatchContext, Quamina, QuaminaError};
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
+use std::hash::Hash;
+use std::sync::Arc;
+
+/// A [`Quamina`] that threads can match against while another updates it.
+///
+/// Matches read the last published snapshot of the patterns and take no
+/// locks, so they never wait on an update. [`update`](Self::update) changes
+/// the patterns through a `&mut Quamina`, one update at a time, then publishes
+/// a new snapshot. A match that overlaps an update sees the patterns from
+/// either before it or after it.
+///
+/// Compared with a `RwLock<Quamina>`, matches don't stop while patterns change,
+/// and the work of freezing new patterns for matching falls on the updater
+/// rather than on whichever match comes next.
+///
+/// ```
+/// use quamina::{Quamina, SharedQuamina};
+/// use std::sync::Arc;
+///
+/// # fn main() -> Result<(), quamina::QuaminaError> {
+/// let shared = Arc::new(SharedQuamina::new(Quamina::new()));
+/// shared.update(|q| q.add_pattern("p1", r#"{"status": ["active"]}"#))?;
+///
+/// let reader = Arc::clone(&shared);
+/// let matcher = std::thread::spawn(move || reader.matches_for_event(br#"{"status":"active"}"#));
+/// shared.update(|q| q.delete_patterns(&"p1"))?;
+///
+/// // Depending on timing, the match ran before or after the delete.
+/// let hits = matcher.join().unwrap()?;
+/// assert!(hits == ["p1"] || hits.is_empty());
+/// assert!(shared.matches_for_event(br#"{"status":"active"}"#)?.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+pub struct SharedQuamina<X: Clone + Eq + Hash + Send + Sync = String> {
+    snapshot: ArcSwap<Snapshot<X>>,
+    writer: Mutex<Quamina<X>>,
+}
+
+/// Everything a match reads, published as one unit so that a match never
+/// pairs one update's automaton with another's deleted patterns.
+struct Snapshot<X: Clone + Eq + Hash> {
+    root: Arc<FrozenFieldMatcher<X>>,
+    matching: MatchContext<X>,
+}
+
+impl<X: Clone + Eq + Hash + Send + Sync> Snapshot<X> {
+    fn of(q: &Quamina<X>) -> Self {
+        Self {
+            root: Arc::clone(&q.automaton.frozen_root()),
+            matching: q.matching.clone(),
+        }
+    }
+}
+
+impl<X: Clone + Eq + Hash + Send + Sync> SharedQuamina<X> {
+    /// Share `q`, with its patterns and settings.
+    pub fn new(q: Quamina<X>) -> Self {
+        Self {
+            snapshot: ArcSwap::from_pointee(Snapshot::of(&q)),
+            writer: Mutex::new(q),
+        }
+    }
+
+    /// Find the patterns that match `event`, as
+    /// [`Quamina::matches_for_event`] does.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Quamina::matches_for_event`].
+    pub fn matches_for_event(&self, event: &[u8]) -> Result<Vec<X>, QuaminaError> {
+        let snapshot = self.snapshot.load();
+        snapshot.matching.matches_for_event(&snapshot.root, event)
+    }
+
+    /// Run `f` on the patterns, then publish them to later matches.
+    ///
+    /// Each update freezes what `f` changed, so a batch of changes made in one
+    /// update costs less than the same changes made one update each. If `f`
+    /// panics, its changes are published by the next update.
+    ///
+    /// ```
+    /// # use quamina::{Quamina, SharedQuamina};
+    /// let shared = SharedQuamina::new(Quamina::new());
+    /// shared.update(|q| {
+    ///     q.add_pattern("a", r#"{"x": [1]}"#)?;
+    ///     q.add_pattern("b", r#"{"x": [2]}"#)
+    /// }).unwrap();
+    /// assert_eq!(shared.update(|q| q.pattern_count()), 2);
+    /// ```
+    pub fn update<R>(&self, f: impl FnOnce(&mut Quamina<X>) -> R) -> R {
+        let mut q = self.writer.lock();
+        let result = f(&mut q);
+        self.snapshot.store(Arc::new(Snapshot::of(&q)));
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{JsonFlattener, QuaminaBuilder};
+
+    fn sorted(mut hits: Vec<String>) -> Vec<String> {
+        hits.sort();
+        hits
+    }
+
+    #[test]
+    fn updates_are_visible_to_later_matches() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        let event = br#"{"a": "x", "b": "y"}"#;
+        assert!(shared.matches_for_event(event).unwrap().is_empty());
+
+        shared
+            .update(|q| {
+                q.add_pattern("pa".into(), r#"{"a": ["x"]}"#)?;
+                q.add_pattern("pb".into(), r#"{"b": ["y"]}"#)
+            })
+            .unwrap();
+        assert_eq!(
+            sorted(shared.matches_for_event(event).unwrap()),
+            ["pa", "pb"]
+        );
+
+        shared.update(|q| q.delete_patterns(&"pa".into())).unwrap();
+        assert_eq!(shared.matches_for_event(event).unwrap(), ["pb"]);
+
+        assert_eq!(shared.update(Quamina::rebuild), 1);
+        assert_eq!(shared.matches_for_event(event).unwrap(), ["pb"]);
+    }
+
+    #[test]
+    fn keeps_the_patterns_and_flattener_it_was_given() {
+        let mut q = QuaminaBuilder::<String>::new()
+            .with_flattener(Box::new(JsonFlattener::new()))
+            .unwrap()
+            .build()
+            .unwrap();
+        q.add_pattern("p".into(), r#"{"a": ["x"]}"#).unwrap();
+        let shared = SharedQuamina::new(q);
+        assert_eq!(shared.matches_for_event(br#"{"a": "x"}"#).unwrap(), ["p"]);
+    }
+
+    #[test]
+    fn maybe_rebuild_counts_shared_matches() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        shared
+            .update(|q| {
+                q.add_pattern("live".into(), r#"{"a": ["x"]}"#)?;
+                q.add_pattern("gone".into(), r#"{"a": ["x"]}"#)?;
+                q.delete_patterns(&"gone".into())
+            })
+            .unwrap();
+        assert_eq!(shared.update(Quamina::maybe_rebuild), 0);
+
+        // Each match emits "live" and filters "gone": past both thresholds.
+        for _ in 0..500 {
+            shared.matches_for_event(br#"{"a": "x"}"#).unwrap();
+        }
+        assert_eq!(shared.update(Quamina::maybe_rebuild), 1);
+        assert_eq!(shared.update(|q| q.pruner_stats().filtered()), 0);
+    }
+
+    #[test]
+    fn an_update_shares_what_it_left_unchanged() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        shared
+            .update(|q| {
+                q.add_pattern("a".into(), r#"{"a": ["x"]}"#)?;
+                q.delete_patterns(&"a".into())
+            })
+            .unwrap();
+        let deleted = || Arc::clone(&shared.snapshot.load().matching.deleted_patterns);
+        let before = deleted();
+        shared
+            .update(|q| q.add_pattern("b".into(), r#"{"b": ["y"]}"#))
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &deleted()));
+    }
+
+    #[test]
+    fn matches_never_see_a_half_applied_update() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        shared
+            .update(|q| q.add_pattern("stable".into(), r#"{"a": ["x"]}"#))
+            .unwrap();
+        let event = br#"{"a": "x", "b": "y"}"#;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        // "one" and "two" come and go together.
+                        let hits = sorted(shared.matches_for_event(event).unwrap());
+                        assert!(
+                            hits == ["stable"] || hits == ["one", "stable", "two"],
+                            "{hits:?}"
+                        );
+                    }
+                });
+            }
+            for i in 0..200 {
+                shared
+                    .update(|q| {
+                        q.add_pattern("one".into(), r#"{"a": ["x"]}"#)?;
+                        q.add_pattern("two".into(), r#"{"b": ["y"]}"#)
+                    })
+                    .unwrap();
+                shared
+                    .update(|q| {
+                        q.delete_patterns(&"one".into())?;
+                        q.delete_patterns(&"two".into())?;
+                        if i % 10 == 0 {
+                            q.rebuild();
+                        }
+                        Ok::<_, QuaminaError>(())
+                    })
+                    .unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}

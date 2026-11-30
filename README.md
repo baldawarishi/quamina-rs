@@ -292,11 +292,18 @@ match q.add_pattern("bad", r#"{"x": "not-an-array"}"#) {
 
 Share one `Quamina` instance across threads with `Arc`. Each thread uses its own matching buffers. Threads can call `matches_for_event()` at the same time without contending for a global match lock.
 
-`add_pattern` needs mutable access. If several threads change patterns, protect the instance with a lock:
+`add_pattern` needs mutable access. To change patterns while other threads match, use `SharedQuamina`. Its matches read the last published snapshot without taking a lock, so they never wait for an update. Updates run one at a time and publish once each:
 
 ```rust
-let q = Arc::new(RwLock::new(Quamina::new()));
+use quamina::{Quamina, SharedQuamina};
+use std::sync::Arc;
+
+let shared = Arc::new(SharedQuamina::new(Quamina::new()));
+shared.update(|q| q.add_pattern("p1".to_string(), r#"{"status": ["active"]}"#))?;
+let hits = shared.matches_for_event(br#"{"status": "active"}"#)?;
 ```
+
+A `RwLock<Quamina>` also works. With it, matches wait while patterns change, and the first match after a change freezes it while the others wait. In `benches/concurrent_update.rs`, with one thread changing patterns as fast as it can, `SharedQuamina` served over 20 times as many matches with p99 latency about 100 times lower.
 
 `clone()` rebuilds the automaton from its stored patterns. Cloning can take time when the matcher contains many patterns.
 
@@ -380,7 +387,7 @@ Quamina uses these techniques on the matching path:
 
 - **Q-number ranges:** Quamina converts JSON numbers into bytes that keep the same numeric order. It can then match numeric ranges with the same automata that match strings. The temporary value stays in a fixed stack buffer and does not allocate heap memory.
 - **Lazy DFA cache:** `BuiltForSpeed` converts small NFAs into DFAs before matching. For some larger pattern sets, Quamina creates DFA states only when events use them. Quamina limits the cache size and keeps an NFA fallback.
-- **Immutable snapshots:** Matching threads share a read-only automaton. Each thread uses its own work buffers. Pattern changes create the next snapshot outside the matching path.
+- **Immutable snapshots:** Matching threads share a read-only automaton. Each thread uses its own work buffers. A pattern change refreezes only the parts of the automaton it touched and reuses the rest.
 
 ## Kani formal verification
 

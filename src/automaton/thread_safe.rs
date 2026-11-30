@@ -13,6 +13,7 @@
 //! wraps Rc behind a Mutex. All verified by Miri threading tests in CI.
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -205,6 +206,97 @@ impl<X: Clone + Eq + Hash> FrozenFieldMatcher<X> {
             vm.transition_on(value, is_number, bufs)
         } else {
             Transitions::Empty
+        }
+    }
+
+    /// Match an event's fields, sorted by path, with this matcher as the root.
+    pub(crate) fn matches_for_fields(
+        self: &Arc<Self>,
+        fields: &[crate::flatten_json::Field<'_>],
+        bufs: &mut NfaBuffers,
+    ) -> Vec<X> {
+        if fields.is_empty() {
+            return self
+                .exists_false
+                .values()
+                .flat_map(|exists_trans| exists_trans.matches.iter().cloned())
+                .collect();
+        }
+
+        let mut matches = FrozenMatchSet::new();
+        bufs.clear();
+
+        for i in 0..fields.len() {
+            Self::try_to_match_direct(fields, i, self, &mut matches, bufs);
+        }
+
+        matches.into_vec()
+    }
+
+    fn try_to_match_direct(
+        fields: &[crate::flatten_json::Field<'_>],
+        index: usize,
+        state: &Arc<Self>,
+        matches: &mut FrozenMatchSet<X>,
+        bufs: &mut NfaBuffers,
+    ) {
+        let field = &fields[index];
+        let path = field.path_str();
+        let value = field.value_bytes();
+        let array_trail = field.array_trail_slice();
+
+        // Check exists:true transition
+        if let Some(exists_trans) = state.exists_true.get(path) {
+            for m in &exists_trans.matches {
+                matches.add(m.clone());
+            }
+            for next_idx in (index + 1)..fields.len() {
+                if no_array_trail_conflict_ref(array_trail, fields[next_idx].array_trail_slice()) {
+                    Self::try_to_match_direct(fields, next_idx, exists_trans, matches, bufs);
+                }
+            }
+            Self::check_exists_false_direct(state, fields, index, matches, bufs);
+        }
+
+        // Check exists:false
+        Self::check_exists_false_direct(state, fields, index, matches, bufs);
+
+        // Try value transitions
+        let next_states = state.transition_on(path, value, field.is_number, bufs);
+
+        for next_state in next_states.iter() {
+            for m in &next_state.matches {
+                matches.add(m.clone());
+            }
+
+            for next_idx in (index + 1)..fields.len() {
+                if no_array_trail_conflict_ref(array_trail, fields[next_idx].array_trail_slice()) {
+                    Self::try_to_match_direct(fields, next_idx, next_state, matches, bufs);
+                }
+            }
+
+            Self::check_exists_false_direct(next_state, fields, index, matches, bufs);
+        }
+    }
+
+    fn check_exists_false_direct(
+        state: &Arc<Self>,
+        fields: &[crate::flatten_json::Field<'_>],
+        index: usize,
+        matches: &mut FrozenMatchSet<X>,
+        bufs: &mut NfaBuffers,
+    ) {
+        for (path, exists_trans) in &state.exists_false {
+            let field_exists = fields
+                .binary_search_by(|f| f.path.as_ref().cmp(path.as_bytes()))
+                .is_ok();
+
+            if !field_exists {
+                for m in &exists_trans.matches {
+                    matches.add(m.clone());
+                }
+                Self::try_to_match_direct(fields, index, exists_trans, matches, bufs);
+            }
         }
     }
 }
@@ -439,6 +531,34 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
     }
 }
 
+/// A mutable matcher's last frozen form, so a freeze only redoes the matchers
+/// that changed since the one before. Tagged with the build mode it was frozen
+/// under, which shapes value matchers.
+pub struct FrozenCache<T>(RefCell<Option<(MatcherBuildMode, Arc<T>)>>);
+
+impl<T> Default for FrozenCache<T> {
+    fn default() -> Self {
+        Self(RefCell::new(None))
+    }
+}
+
+impl<T> FrozenCache<T> {
+    pub fn clear(&self) {
+        self.0.borrow_mut().take();
+    }
+
+    fn get(&self, mode: MatcherBuildMode) -> Option<Arc<T>> {
+        match &*self.0.borrow() {
+            Some((frozen_mode, frozen)) if *frozen_mode == mode => Some(frozen.clone()),
+            _ => None,
+        }
+    }
+
+    fn set(&self, mode: MatcherBuildMode, frozen: &Arc<T>) {
+        *self.0.borrow_mut() = Some((mode, frozen.clone()));
+    }
+}
+
 /// Internal state for building patterns (protected by mutex)
 struct BuildState<X: Clone + Eq + Hash> {
     /// The mutable root for building
@@ -463,7 +583,8 @@ impl<X: Clone + Eq + Hash> BuildState<X> {
 /// This matcher is `Send + Sync`, allowing concurrent access from multiple threads.
 /// Pattern addition is serialized via a mutex. Matching is lock-free in steady state
 /// but lazily freezes the mutable structures on the first match after pattern additions,
-/// amortizing the freeze cost to avoid O(n²) overhead from per-add freezing.
+/// so a batch of adds pays for one freeze. A freeze rebuilds only the matchers
+/// changed since the last one and reuses the rest.
 ///
 /// See `tests::test_thread_safe_core_matcher_basic` for usage example.
 pub struct ThreadSafeCoreMatcher<X: Clone + Eq + Hash + Send + Sync> {
@@ -518,6 +639,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
     /// Set the build mode. The next freeze — triggered by the following match —
     /// rebuilds the frozen snapshot under the new mode.
     pub fn set_build_mode(&self, mode: MatcherBuildMode) {
+        // Under the build lock, so a freeze in progress can't clear the flag
+        // after freezing under the old mode.
+        let _build_state = self.build_lock.lock();
         self.build_mode.store(mode as u8, Ordering::Release);
         self.needs_freeze.store(true, Ordering::Release);
     }
@@ -571,12 +695,12 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         stats
     }
 
-    /// Empty every lazy DFA cache in the frozen matcher, as if just frozen.
+    /// Empty every lazy DFA cache reachable from `root`, as if just frozen.
     ///
     /// Matching fills these caches as it goes, so a panic part way through a
     /// match can leave one inconsistent; a caught match panic calls this.
-    pub(crate) fn reset_lazy_dfas(&self) {
-        Self::for_each_value_matcher(&self.root.load(), |vm| {
+    pub(crate) fn reset_lazy_dfas(root: &FrozenFieldMatcher<X>) {
+        Self::for_each_value_matcher(root, |vm| {
             if let Some(ref lazy_dfa) = vm.lazy_dfa {
                 lazy_dfa.lock().reset();
             }
@@ -633,19 +757,27 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         }
     }
 
+    /// The frozen matcher for every pattern added so far, freezing first if
+    /// any were added since the last freeze.
+    pub(crate) fn frozen_root(&self) -> arc_swap::Guard<Arc<FrozenFieldMatcher<X>>> {
+        self.ensure_frozen();
+        self.root.load()
+    }
+
     /// Ensure the frozen snapshot is up-to-date.
     ///
     /// If patterns have been added since the last freeze, acquires the build lock
     /// and freezes the mutable structures into a new frozen snapshot. This defers
-    /// the O(n*L) freeze cost to the first match after a batch of adds, avoiding
-    /// O(n²*L) total cost from freezing after every individual add_pattern.
+    /// the freeze to the first match after a batch of adds, so each matcher the
+    /// batch changed is frozen once rather than once per add.
     fn ensure_frozen(&self) {
         if self.needs_freeze.load(Ordering::Acquire) {
             let build_state = self.build_lock.lock();
             // Double-check under lock: another thread may have frozen already
             if self.needs_freeze.load(Ordering::Relaxed) {
-                let frozen = self.freeze_field_matcher(&build_state.root);
-                self.root.store(Arc::new(frozen));
+                let mode = self.build_mode();
+                self.root
+                    .store(self.freeze_field_matcher(&build_state.root, mode));
                 self.needs_freeze.store(false, Ordering::Release);
             }
         }
@@ -791,87 +923,80 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         }
     }
 
-    /// Freeze a MutableFieldMatcher into a FrozenFieldMatcher
-    fn freeze_field_matcher(&self, mutable: &Rc<MutableFieldMatcher<X>>) -> FrozenFieldMatcher<X> {
-        // Use a cache to handle cycles and sharing
-        let mut cache: FxHashMap<*const MutableFieldMatcher<X>, Arc<FrozenFieldMatcher<X>>> =
-            FxHashMap::default();
-        self.freeze_field_matcher_impl(mutable, &mut cache)
-    }
-
-    fn freeze_field_matcher_impl(
+    /// Freeze `mutable` under `mode`, reusing the frozen form of every matcher
+    /// that hasn't changed since it was last frozen under that mode.
+    fn freeze_field_matcher(
         &self,
-        mutable: &Rc<MutableFieldMatcher<X>>,
-        cache: &mut FxHashMap<*const MutableFieldMatcher<X>, Arc<FrozenFieldMatcher<X>>>,
-    ) -> FrozenFieldMatcher<X> {
-        let ptr = Rc::as_ptr(mutable);
-
-        // Check cache first
-        if let Some(cached) = cache.get(&ptr) {
-            // Return a clone of the cached frozen matcher's contents
-            return (*cached.as_ref()).clone();
+        mutable: &MutableFieldMatcher<X>,
+        mode: MatcherBuildMode,
+    ) -> Arc<FrozenFieldMatcher<X>> {
+        if let Some(frozen) = mutable.frozen.get(mode) {
+            return frozen;
         }
-
-        // Create a placeholder to handle cycles
-        let placeholder = Arc::new(FrozenFieldMatcher::new());
-        cache.insert(ptr, placeholder);
-
-        // Freeze transitions
-        let mut frozen_transitions = FxHashMap::default();
-        for (path, vm) in mutable.transitions.borrow().iter() {
-            let frozen_vm = self.freeze_value_matcher(vm, cache);
-            frozen_transitions.insert(path.clone(), Arc::new(frozen_vm));
-        }
-
-        // Freeze exists_true
-        let mut frozen_exists_true = FxHashMap::default();
-        for (path, fm) in mutable.exists_true.borrow().iter() {
-            let frozen_fm = self.freeze_field_matcher_impl(fm, cache);
-            frozen_exists_true.insert(path.clone(), Arc::new(frozen_fm));
-        }
-
-        // Freeze exists_false
-        let mut frozen_exists_false = FxHashMap::default();
-        for (path, fm) in mutable.exists_false.borrow().iter() {
-            let frozen_fm = self.freeze_field_matcher_impl(fm, cache);
-            frozen_exists_false.insert(path.clone(), Arc::new(frozen_fm));
-        }
-
-        FrozenFieldMatcher {
-            transitions: frozen_transitions,
+        let freeze_all = |map: &RefCell<FxHashMap<String, Rc<MutableFieldMatcher<X>>>>| {
+            map.borrow()
+                .iter()
+                .map(|(path, fm)| (path.clone(), self.freeze_field_matcher(fm, mode)))
+                .collect()
+        };
+        let frozen = Arc::new(FrozenFieldMatcher {
+            transitions: mutable
+                .transitions
+                .borrow()
+                .iter()
+                .map(|(path, vm)| (path.clone(), self.freeze_value_matcher(vm, mode)))
+                .collect(),
             matches: mutable.matches.borrow().clone(),
-            exists_true: frozen_exists_true,
-            exists_false: frozen_exists_false,
-        }
+            exists_true: freeze_all(&mutable.exists_true),
+            exists_false: freeze_all(&mutable.exists_false),
+        });
+        mutable.frozen.set(mode, &frozen);
+        frozen
     }
 
+    /// Freeze `mutable` under `mode`, or reuse its frozen form if it hasn't
+    /// changed since. See [`Self::freeze_field_matcher`].
     fn freeze_value_matcher(
         &self,
-        mutable: &Rc<MutableValueMatcher<X>>,
-        cache: &mut FxHashMap<*const MutableFieldMatcher<X>, Arc<FrozenFieldMatcher<X>>>,
+        mutable: &MutableValueMatcher<X>,
+        mode: MatcherBuildMode,
+    ) -> Arc<FrozenValueMatcher<X>> {
+        if let Some(frozen) = mutable.frozen.get(mode) {
+            return frozen;
+        }
+        let frozen = Arc::new(self.freeze_value_matcher_contents(mutable, mode));
+        mutable.frozen.set(mode, &frozen);
+        frozen
+    }
+
+    fn freeze_value_matcher_contents(
+        &self,
+        mutable: &MutableValueMatcher<X>,
+        mode: MatcherBuildMode,
     ) -> FrozenValueMatcher<X> {
         // Handle singleton optimization
         let singleton_match = mutable.singleton_match.borrow().clone();
-        let singleton_transition = mutable.singleton_transition.borrow().as_ref().map(|fm| {
-            let frozen = self.freeze_field_matcher_impl(fm, cache);
-            Arc::new(frozen)
-        });
+        let singleton_transition = mutable
+            .singleton_transition
+            .borrow()
+            .as_ref()
+            .map(|fm| self.freeze_field_matcher(fm, mode));
 
         // Build transition map for automaton-based matching
         // Use the pointer address as the key - matches what arena traversal returns
-        let mut transition_map = FxHashMap::default();
-        for (ptr, mutable_fm) in mutable.transition_map.borrow().iter() {
-            let frozen_fm = self.freeze_field_matcher_impl(mutable_fm, cache);
-            // Use the raw pointer value as the key (cast to usize for hash stability)
-            transition_map.insert(*ptr as usize, Arc::new(frozen_fm));
-        }
+        let transition_map = mutable
+            .transition_map
+            .borrow()
+            .iter()
+            .map(|(ptr, fm)| (*ptr as usize, self.freeze_field_matcher(fm, mode)))
+            .collect();
 
         // Copy the multi-condition NFAs (for lookaround patterns). Under
         // BuiltForSpeed each of a pattern's automata converts the same way the
         // main arena does, subject to the same state cap and byte budget.
         let mut multi_condition_nfas = mutable.multi_condition_nfas.borrow().clone();
         #[cfg(not(miri))]
-        if self.build_mode() == MatcherBuildMode::BuiltForSpeed {
+        if mode == MatcherBuildMode::BuiltForSpeed {
             for mc in &mut multi_condition_nfas {
                 if mc.primary_is_nfa
                     && let Some((arena, start)) =
@@ -915,7 +1040,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             // Under Miri, skip DFA conversion regardless of mode (FxHashMap/Mutex
             // are ~200× slower under interpretation).
             #[cfg(not(miri))]
-            if main_arena_is_nfa && self.build_mode() == MatcherBuildMode::BuiltForSpeed {
+            if main_arena_is_nfa && mode == MatcherBuildMode::BuiltForSpeed {
                 // Tier 1: Attempt eager NFA→DFA conversion.
                 let eager_budget =
                     (arena.len() * EAGER_DFA_BUDGET_MULTIPLIER).min(EAGER_DFA_BUDGET_CAP);
@@ -1210,103 +1335,6 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
                     matches.add(m.clone());
                 }
                 self.try_to_match_ref(fields, index, exists_trans, matches, bufs);
-            }
-        }
-    }
-
-    /// Match fields using flattened fields directly.
-    ///
-    /// This avoids the intermediate EventFieldRef allocation by working
-    /// directly with flatten_json::Field. Fields should already be sorted by path.
-    /// Can be called concurrently from multiple threads. Lock-free in steady state;
-    /// briefly acquires the build lock on the first call after pattern additions.
-    pub fn matches_for_fields_direct(
-        &self,
-        fields: &[crate::flatten_json::Field<'_>],
-        bufs: &mut NfaBuffers,
-    ) -> Vec<X> {
-        self.ensure_frozen();
-        let root = self.root.load();
-
-        if fields.is_empty() {
-            return Self::collect_exists_false_matches(&root);
-        }
-
-        let mut matches = FrozenMatchSet::new();
-        bufs.clear();
-
-        for i in 0..fields.len() {
-            self.try_to_match_direct(fields, i, &root, &mut matches, bufs);
-        }
-
-        matches.into_vec()
-    }
-
-    fn try_to_match_direct(
-        &self,
-        fields: &[crate::flatten_json::Field<'_>],
-        index: usize,
-        state: &Arc<FrozenFieldMatcher<X>>,
-        matches: &mut FrozenMatchSet<X>,
-        bufs: &mut NfaBuffers,
-    ) {
-        let field = &fields[index];
-        let path = field.path_str();
-        let value = field.value_bytes();
-        let array_trail = field.array_trail_slice();
-
-        // Check exists:true transition
-        if let Some(exists_trans) = state.exists_true.get(path) {
-            for m in &exists_trans.matches {
-                matches.add(m.clone());
-            }
-            for next_idx in (index + 1)..fields.len() {
-                if no_array_trail_conflict_ref(array_trail, fields[next_idx].array_trail_slice()) {
-                    self.try_to_match_direct(fields, next_idx, exists_trans, matches, bufs);
-                }
-            }
-            self.check_exists_false_direct(state, fields, index, matches, bufs);
-        }
-
-        // Check exists:false
-        self.check_exists_false_direct(state, fields, index, matches, bufs);
-
-        // Try value transitions
-        let next_states = state.transition_on(path, value, field.is_number, bufs);
-
-        for next_state in next_states.iter() {
-            for m in &next_state.matches {
-                matches.add(m.clone());
-            }
-
-            for next_idx in (index + 1)..fields.len() {
-                if no_array_trail_conflict_ref(array_trail, fields[next_idx].array_trail_slice()) {
-                    self.try_to_match_direct(fields, next_idx, next_state, matches, bufs);
-                }
-            }
-
-            self.check_exists_false_direct(next_state, fields, index, matches, bufs);
-        }
-    }
-
-    fn check_exists_false_direct(
-        &self,
-        state: &Arc<FrozenFieldMatcher<X>>,
-        fields: &[crate::flatten_json::Field<'_>],
-        index: usize,
-        matches: &mut FrozenMatchSet<X>,
-        bufs: &mut NfaBuffers,
-    ) {
-        for (path, exists_trans) in &state.exists_false {
-            let field_exists = fields
-                .binary_search_by(|f| f.path.as_ref().cmp(path.as_bytes()))
-                .is_ok();
-
-            if !field_exists {
-                for m in &exists_trans.matches {
-                    matches.add(m.clone());
-                }
-                self.try_to_match_direct(fields, index, exists_trans, matches, bufs);
             }
         }
     }
@@ -2030,7 +2058,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            m.matches_for_fields_direct(&fields, &mut bufs),
+            m.frozen_root().matches_for_fields(&fields, &mut bufs),
             vec!["p1".to_string()]
         );
 
@@ -2042,7 +2070,7 @@ mod tests {
             is_number: false,
         }];
         assert_eq!(
-            m.matches_for_fields_direct(&single, &mut bufs),
+            m.frozen_root().matches_for_fields(&single, &mut bufs),
             Vec::<String>::new()
         );
     }
@@ -2060,7 +2088,9 @@ mod tests {
             is_number: false,
         }];
         assert!(
-            m.matches_for_fields_direct(&single, &mut bufs).is_empty(),
+            m.frozen_root()
+                .matches_for_fields(&single, &mut bufs)
+                .is_empty(),
             "single field must not self-match"
         );
 
@@ -2079,7 +2109,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            m.matches_for_fields_direct(&two, &mut bufs),
+            m.frozen_root().matches_for_fields(&two, &mut bufs),
             vec!["p1".to_string()]
         );
     }
@@ -2097,7 +2127,9 @@ mod tests {
             is_number: false,
         }];
         assert!(
-            m.matches_for_fields_direct(&single, &mut bufs).is_empty(),
+            m.frozen_root()
+                .matches_for_fields(&single, &mut bufs)
+                .is_empty(),
             "single field must not satisfy exists:true AND value on same field"
         );
 
@@ -2116,7 +2148,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            m.matches_for_fields_direct(&two, &mut bufs),
+            m.frozen_root().matches_for_fields(&two, &mut bufs),
             vec!["p1".to_string()]
         );
     }
@@ -2140,7 +2172,7 @@ mod tests {
             is_number: false,
         }];
         assert_eq!(
-            m.matches_for_fields_direct(&without, &mut bufs),
+            m.frozen_root().matches_for_fields(&without, &mut bufs),
             vec!["p1".to_string()],
             "exists:false should match when field is absent"
         );
@@ -2153,7 +2185,8 @@ mod tests {
             is_number: false,
         }];
         assert!(
-            m.matches_for_fields_direct(&with_field, &mut bufs)
+            m.frozen_root()
+                .matches_for_fields(&with_field, &mut bufs)
                 .is_empty(),
             "exists:false should not match when field is present"
         );
@@ -2313,9 +2346,11 @@ mod tests {
 
         *vm.main_arena.borrow_mut() = Some((arena, start));
 
-        let mut cache = FxHashMap::default();
-        let frozen = matcher.freeze_value_matcher(&vm, &mut cache);
-        let (frozen_arena, _) = frozen.main_arena.expect("main arena should freeze");
+        let frozen = matcher.freeze_value_matcher(&vm, MatcherBuildMode::BuiltForComfort);
+        let (frozen_arena, _) = frozen
+            .main_arena
+            .as_ref()
+            .expect("main arena should freeze");
 
         assert_eq!(
             frozen_arena.len(),
