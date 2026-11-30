@@ -150,21 +150,26 @@ mod tests {
 
     #[test]
     fn maybe_rebuild_counts_shared_matches() {
-        let shared = SharedQuamina::new(Quamina::<String>::new());
+        // Odd ids are deleted. Small ids keep this quick under Miri.
+        let shared = SharedQuamina::new(Quamina::<u32>::new());
         shared
             .update(|q| {
-                q.add_pattern("live".into(), r#"{"a": ["x"]}"#)?;
-                q.add_pattern("gone".into(), r#"{"a": ["x"]}"#)?;
-                q.delete_patterns(&"gone".into())
+                for id in 0..20 {
+                    q.add_pattern(id, r#"{"a": ["x"]}"#)?;
+                    if id % 2 == 1 {
+                        q.delete_patterns(&id)?;
+                    }
+                }
+                Ok::<_, QuaminaError>(())
             })
             .unwrap();
         assert_eq!(shared.update(Quamina::maybe_rebuild), 0);
 
-        // Each match emits "live" and filters "gone": past both thresholds.
-        for _ in 0..500 {
+        // Each match emits 10 ids and filters 10: past both thresholds.
+        for _ in 0..50 {
             shared.matches_for_event(br#"{"a": "x"}"#).unwrap();
         }
-        assert_eq!(shared.update(Quamina::maybe_rebuild), 1);
+        assert_eq!(shared.update(Quamina::maybe_rebuild), 10);
         assert_eq!(shared.update(|q| q.pruner_stats().filtered()), 0);
     }
 
@@ -206,7 +211,9 @@ mod tests {
                     }
                 });
             }
-            for i in 0..200 {
+            // Miri interprets every step, and the readers spin all the while.
+            let rounds = if cfg!(miri) { 3 } else { 200 };
+            for i in 0..rounds {
                 shared
                     .update(|q| {
                         q.add_pattern("one".into(), r#"{"a": ["x"]}"#)?;
@@ -217,7 +224,7 @@ mod tests {
                     .update(|q| {
                         q.delete_patterns(&"one".into())?;
                         q.delete_patterns(&"two".into())?;
-                        if i % 10 == 0 {
+                        if i % 2 == 0 {
                             q.rebuild();
                         }
                         Ok::<_, QuaminaError>(())
