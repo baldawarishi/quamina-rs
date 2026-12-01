@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 /// A [`Quamina`] that threads can match against while another updates it.
 ///
-/// Matches read the last published snapshot of the patterns and take no
-/// locks, so they never wait on an update. [`update`](Self::update) changes
-/// the patterns through a `&mut Quamina`, one update at a time, then publishes
-/// a new snapshot. A match that overlaps an update sees the patterns from
-/// either before it or after it.
+/// Matches read the last published snapshot of the patterns without taking
+/// the updaters' lock, so they never wait on an update. (A custom flattener
+/// and lazy DFA caches still take locks of their own, as they do in a
+/// `Quamina`.) [`update`](Self::update) changes the patterns through a
+/// `&mut Quamina`, one update at a time, then publishes a new snapshot. A
+/// match that overlaps an update sees the patterns from either before it or
+/// after it.
 ///
 /// Compared with a `RwLock<Quamina>`, matches don't stop while patterns change,
 /// and the work of freezing new patterns for matching falls on the updater
@@ -76,14 +78,20 @@ impl<X: Clone + Eq + Hash + Send + Sync> SharedQuamina<X> {
     /// The same as [`Quamina::matches_for_event`].
     pub fn matches_for_event(&self, event: &[u8]) -> Result<Vec<X>, QuaminaError> {
         let snapshot = self.snapshot.load();
-        snapshot.matching.matches_for_event(&snapshot.root, event)
+        snapshot
+            .matching
+            .matches_for_event(|| &snapshot.root, event)
     }
 
     /// Run `f` on the patterns, then publish them to later matches.
     ///
     /// Each update freezes what `f` changed, so a batch of changes made in one
-    /// update costs less than the same changes made one update each. If `f`
-    /// panics, its changes are published by the next update.
+    /// update costs less than the same changes made one update each.
+    ///
+    /// An update is not a transaction. Whatever `f` changed is published when
+    /// it returns, whatever it returns: a batch that stops at an `Err` part way
+    /// through still publishes the changes made before it. If `f` panics, its
+    /// changes so far are published by the next update.
     ///
     /// ```
     /// # use quamina::{Quamina, SharedQuamina};
@@ -116,7 +124,7 @@ mod tests {
     fn updates_are_visible_to_later_matches() {
         let shared = SharedQuamina::new(Quamina::<String>::new());
         let event = br#"{"a": "x", "b": "y"}"#;
-        assert!(shared.matches_for_event(event).unwrap().is_empty());
+        assert_eq!(shared.matches_for_event(event).unwrap(), [] as [String; 0]);
 
         shared
             .update(|q| {
@@ -134,6 +142,35 @@ mod tests {
 
         assert_eq!(shared.update(Quamina::rebuild), 1);
         assert_eq!(shared.matches_for_event(event).unwrap(), ["pb"]);
+    }
+
+    #[test]
+    fn matches_during_an_update_see_the_patterns_before_it() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        let event = br#"{"a": "x"}"#;
+        shared
+            .update(|q| {
+                q.add_pattern("new".into(), r#"{"a": ["x"]}"#)?;
+                // Matching doesn't take the lock this update holds.
+                assert_eq!(shared.matches_for_event(event)?, [] as [String; 0]);
+                Ok::<_, QuaminaError>(())
+            })
+            .unwrap();
+        assert_eq!(shared.matches_for_event(event).unwrap(), ["new"]);
+    }
+
+    #[test]
+    fn an_update_that_fails_part_way_publishes_what_it_changed() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        let result = shared.update(|q| {
+            q.add_pattern("good".into(), r#"{"a": ["x"]}"#)?;
+            q.add_pattern("bad".into(), "not json")
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            shared.matches_for_event(br#"{"a": "x"}"#).unwrap(),
+            ["good"]
+        );
     }
 
     #[test]
@@ -170,6 +207,25 @@ mod tests {
             shared.matches_for_event(br#"{"a": "x"}"#).unwrap();
         }
         assert_eq!(shared.update(Quamina::maybe_rebuild), 10);
+        assert_eq!(shared.update(|q| q.pruner_stats().filtered()), 0);
+    }
+
+    #[test]
+    fn matches_on_an_older_snapshot_miss_the_rebuilt_counts() {
+        let shared = SharedQuamina::new(Quamina::<u32>::new());
+        shared
+            .update(|q| {
+                q.add_pattern(0, r#"{"a": ["x"]}"#)?;
+                q.delete_patterns(&0)
+            })
+            .unwrap();
+        let old = shared.snapshot.load_full();
+        shared.update(Quamina::rebuild);
+
+        // A match still running on the old snapshot finishes after the rebuild.
+        old.matching
+            .matches_for_event(|| &old.root, br#"{"a": "x"}"#)
+            .unwrap();
         assert_eq!(shared.update(|q| q.pruner_stats().filtered()), 0);
     }
 

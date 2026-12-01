@@ -42,6 +42,7 @@ use segments_tree::SegmentsTree;
 use std::cell::RefCell;
 use std::fmt;
 use std::hash::Hash;
+use std::ops::Deref;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,11 +64,6 @@ pub struct PrunerStats {
 }
 
 impl PrunerStats {
-    fn reset(&self) {
-        self.emitted.store(0, Ordering::Relaxed);
-        self.filtered.store(0, Ordering::Relaxed);
-    }
-
     fn add_emitted(&self, count: u64) {
         self.emitted.fetch_add(count, Ordering::Relaxed);
     }
@@ -782,11 +778,17 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         }
 
         // Automaton accepted — now commit to bookkeeping state. Both are
-        // copied first if a SharedQuamina snapshot still shares them.
+        // copied first if a SharedQuamina snapshot still shares them, so
+        // they are only touched when something changes.
         let matching = &mut self.matching;
-        let segments_tree = Arc::make_mut(&mut matching.segments_tree);
-        for field_path in fields.keys() {
-            segments_tree.add(field_path);
+        if fields
+            .keys()
+            .any(|path| !matching.segments_tree.contains(path))
+        {
+            let segments_tree = Arc::make_mut(&mut matching.segments_tree);
+            for field_path in fields.keys() {
+                segments_tree.add(field_path);
+            }
         }
 
         // If pattern was previously deleted, un-delete it
@@ -836,10 +838,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// panicked, including in the `Clone`, `Hash` or `Eq` of a pattern ID. A
     /// panic in a custom flattener is not caught.
     pub fn matches_for_event(&self, event: &[u8]) -> Result<Vec<X>, QuaminaError> {
-        // Freezing clones IDs too, so its panics are caught like matching's.
-        let root = panic::catch_unwind(AssertUnwindSafe(|| self.automaton.frozen_root()))
-            .map_err(|payload| panicked("matches_for_event", payload.as_ref()))?;
-        self.matching.matches_for_event(&root, event)
+        self.matching
+            .matches_for_event(|| self.automaton.frozen_root(), event)
     }
 
     /// Build a fresh automaton and segments tree from the live pattern
@@ -1114,7 +1114,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         self.automaton = new_automaton;
         self.matching.segments_tree = Arc::new(new_segments_tree);
         self.matching.deleted_patterns = Arc::default();
-        self.matching.pruner_stats.reset();
+        self.matching.pruner_stats = Arc::default();
 
         purged
     }
@@ -1180,7 +1180,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         self.automaton_is_stale = false;
         self.matching.segments_tree = Arc::default();
         self.matching.deleted_patterns = Arc::default();
-        self.matching.pruner_stats.reset();
+        self.matching.pruner_stats = Arc::default();
     }
 
     /// Returns a list of all active (non-deleted) pattern identifiers.
@@ -1231,7 +1231,8 @@ struct MatchContext<X> {
     deleted_patterns: Arc<FxHashSet<X>>,
     /// Custom flattener for non-JSON formats (if provided)
     custom_flattener: Option<Arc<Mutex<Box<dyn flattener::Flattener>>>>,
-    /// Statistics for auto-rebuild decisions
+    /// Statistics for auto-rebuild decisions. Rebuilds and clears start a
+    /// new one, so matches still running on an older snapshot don't count.
     pruner_stats: Arc<PrunerStats>,
 }
 
@@ -1256,10 +1257,12 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
         }
     }
 
-    /// Match `event` against `root`, the automaton this context belongs with.
-    fn matches_for_event(
+    /// Match `event` against the automaton this context belongs with, which
+    /// `root` returns. It is only called once `event` has flattened, so a bad
+    /// event never waits for a freeze.
+    fn matches_for_event<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
-        root: &Arc<FrozenFieldMatcher<X>>,
+        root: impl FnOnce() -> R,
         event: &[u8],
     ) -> Result<Vec<X>, QuaminaError> {
         // Check if we have a custom flattener
@@ -1281,9 +1284,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
     }
 
     /// Match using a custom flattener (slower path with owned data)
-    fn matches_for_event_custom_flattener(
+    fn matches_for_event_custom_flattener<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
-        root: &Arc<FrozenFieldMatcher<X>>,
+        root: impl FnOnce() -> R,
         event: &[u8],
         custom_flattener_mutex: &Mutex<Box<dyn flattener::Flattener>>,
     ) -> Result<Vec<X>, QuaminaError> {
@@ -1314,24 +1317,28 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
     /// and drop the IDs of deleted patterns.
     ///
     /// Like Go's `matchesForFields`, a panic here becomes an error. That covers
-    /// the `Clone`, `Hash` and `Eq` of `X`, which matching and the deleted-ID
-    /// filter both call. Flattening stays outside, as in Go, so a custom
+    /// the `Clone`, `Hash` and `Eq` of `X`, which freezing, matching and the
+    /// deleted-ID filter all call. Flattening stays outside, as in Go, so a custom
     /// flattener's panic is its caller's. `bufs` is cleared at the start of
     /// every match, so a panic leaves nothing in it for the next one, and the
     /// lazy DFA caches matching fills are emptied in case one was mid-update.
-    fn match_fields(
+    fn match_fields<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
-        root: &Arc<FrozenFieldMatcher<X>>,
+        root: impl FnOnce() -> R,
         fields: &mut [flatten_json::Field<'_>],
         bufs: &mut NfaBuffers,
     ) -> Result<Vec<X>, QuaminaError> {
+        let mut frozen = None;
         panic::catch_unwind(AssertUnwindSafe(|| {
+            let root = frozen.insert(root());
             fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             let raw_matches = root.matches_for_fields(fields, bufs);
             self.filter_deleted(raw_matches)
         }))
         .map_err(|payload| {
-            ThreadSafeCoreMatcher::reset_lazy_dfas(root);
+            if let Some(root) = &frozen {
+                ThreadSafeCoreMatcher::reset_lazy_dfas(root);
+            }
             panicked("matches_for_event", payload.as_ref())
         })
     }

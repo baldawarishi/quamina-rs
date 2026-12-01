@@ -661,22 +661,22 @@ fn test_should_rebuild_boundary() {
     stats.add_emitted(1); // now emitted=600, filtered=400, total=1000
     assert!(stats.should_rebuild());
 
-    // Reset and test just above threshold
-    stats.reset();
+    // Just above threshold
+    let stats = PrunerStats::default();
     stats.add_emitted(601);
     stats.add_filtered(400);
     // total = 1001, ratio = 400/601 = 0.67 > 0.2
     assert!(stats.should_rebuild());
 
     // Above threshold but ratio below 0.2 → should NOT rebuild
-    stats.reset();
+    let stats = PrunerStats::default();
     stats.add_emitted(900);
     stats.add_filtered(100);
     // total = 1000, ratio = 100/900 = 0.11 < 0.2
     assert!(!stats.should_rebuild());
 
     // Exactly at ratio boundary: ratio == 0.2 → should NOT rebuild (strict >)
-    stats.reset();
+    let stats = PrunerStats::default();
     stats.add_emitted(1000);
     stats.add_filtered(200);
     // total = 1200 > 1000 threshold, ratio = 200/1000 = 0.2 exactly
@@ -970,6 +970,28 @@ fn test_match_panic_becomes_error_and_matching_continues() {
         [0, 1],
         "a caught panic must not break later matches"
     );
+}
+
+/// An add leaves a freeze pending, which clones IDs. A bad event is refused
+/// before that freeze runs, and a good one gets the freeze's panic as an error.
+#[test]
+fn test_bad_event_is_refused_before_a_pending_freeze() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let budget = std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+    let mut q = Quamina::new();
+    let id = FragileId {
+        id: 0,
+        budget: std::sync::Arc::clone(&budget),
+    };
+    q.add_pattern(id, r#"{"a": ["x"]}"#).unwrap();
+
+    budget.store(0, Relaxed);
+    let bad = q.matches_for_event(b"{").unwrap_err();
+    let good = q.matches_for_event(br#"{"a":"x"}"#).unwrap_err();
+    budget.store(usize::MAX, Relaxed);
+    assert!(matches!(bad, QuaminaError::InvalidJson(_)), "{bad}");
+    assert!(matches!(good, QuaminaError::Panicked(_)), "{good}");
+    assert_eq!(q.matches_for_event(br#"{"a":"x"}"#).unwrap().len(), 1);
 }
 
 /// With a pattern deleted, every hit is also looked up among the deleted IDs,
@@ -2840,9 +2862,8 @@ fn test_flatten_only_untracked_fields_ignored() {
 // PrunerStats tests
 // ============================================================================
 
-/// Verify that add_emitted, add_filtered, emitted, filtered, and reset all
-/// behave correctly — initial values are zero, counters accumulate, and
-/// reset zeroes both.
+/// Verify that add_emitted, add_filtered, emitted and filtered behave
+/// correctly — initial values are zero and counters accumulate.
 #[test]
 fn test_pruner_stats_unit_add_and_read() {
     use super::PrunerStats;
@@ -2873,11 +2894,6 @@ fn test_pruner_stats_unit_add_and_read() {
 
     stats.add_filtered(4);
     assert_eq!(stats.filtered(), 7, "filtered must accumulate to 7");
-
-    // reset must zero both counters
-    stats.reset();
-    assert_eq!(stats.emitted(), 0, "emitted must be 0 after reset");
-    assert_eq!(stats.filtered(), 0, "filtered must be 0 after reset");
 }
 
 /// Exhaustive boundary tests for should_rebuild: covers the 1000-activity

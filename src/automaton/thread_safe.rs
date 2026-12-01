@@ -534,6 +534,12 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
 /// A mutable matcher's last frozen form, so a freeze only redoes the matchers
 /// that changed since the one before. Tagged with the build mode it was frozen
 /// under, which shapes value matchers.
+///
+/// A frozen matcher holds its children's frozen forms, so a cache is only
+/// valid while nothing below it has changed either. Two things keep it so:
+/// every method that changes a matcher clears that matcher's cache first, and
+/// an add reaches a matcher only by walking down from the root through each of
+/// its ancestors, changing, and so clearing, every one of them on the way.
 pub struct FrozenCache<T>(RefCell<Option<(MatcherBuildMode, Arc<T>)>>);
 
 impl<T> Default for FrozenCache<T> {
