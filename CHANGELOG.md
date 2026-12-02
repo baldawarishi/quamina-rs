@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/blob/master/CHANGELOG.md).
 
+## [Unreleased]
+
+### Changed
+- NFA traversal reads the per-state data that it needs on each byte from a dense array; on the `pathological_epsilon` workload, matching runs about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
+
+### Fixed
+- In `BuiltForSpeed` mode, a DFA state with more than 255 matching patterns, like after `aaa…` with patterns `a*`, `aa*`, `aaa*`, …, does not cause `matches_for_event` to fail with `QuaminaError::Panicked`
+
 ## [0.8.0] — 2026-12-02
 
 ### Added

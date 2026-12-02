@@ -3152,7 +3152,7 @@ struct StatsWorkload {
     // Total explicit closure entries; self-only states contribute 0 (sentinel).
     total_closure_entries: u32,
     // Maximum explicit closure size; self-only closures count as 0.
-    max_closure_len: u16,
+    max_closure_len: u32,
     pattern_ids: [usize; 3], // expected match counts for 3 events
 }
 
@@ -3332,6 +3332,23 @@ fn test_arena_stats_workloads() {
             );
         }
     }
+}
+
+/// A DFA state collects the field transitions of every NFA state in its set.
+/// After 300 `a`s, all 300 patterns `a*`, `aa*`, ... accept in one DFA state,
+/// which is more than a `u8` count can hold.
+#[test]
+#[cfg_attr(miri, ignore)] // Under Miri, `BuiltForSpeed` keeps the NFA.
+fn test_dfa_state_with_more_than_255_field_transitions() {
+    let n = 300;
+    let mut q: Quamina<usize> = Quamina::new();
+    q.set_matcher_build_mode(MatcherBuildMode::BuiltForSpeed);
+    for i in 1..=n {
+        let pattern = format!(r#"{{"x": [{{"shellstyle": "{}*"}}]}}"#, "a".repeat(i));
+        q.add_pattern(i, &pattern).unwrap();
+    }
+    let event = format!(r#"{{"x": "{}"}}"#, "a".repeat(n));
+    assert_eq!(q.matches_for_event(event.as_bytes()).unwrap().len(), n);
 }
 
 /// The build mode is a performance knob only: `BuiltForComfort` (NFA) and
