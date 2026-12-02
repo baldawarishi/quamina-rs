@@ -905,7 +905,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// Mark all patterns with the given identifier as deleted.
     ///
     /// Deleted patterns are excluded from match results immediately, but
-    /// their automaton memory is not reclaimed until [`rebuild()`](Self::rebuild).
+    /// they stay in the automaton until [`rebuild()`](Self::rebuild). So adding
+    /// a deleted id again brings its old patterns back as well; to replace an
+    /// id's patterns, rebuild between the delete and the add.
     ///
     /// # Example
     ///
@@ -913,9 +915,14 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # use quamina::Quamina;
     /// # fn main() -> Result<(), quamina::QuaminaError> {
     /// let mut q = Quamina::new();
-    /// q.add_pattern("temp", r#"{"x": [1]}"#)?;
-    /// q.delete_patterns(&"temp")?;
+    /// q.add_pattern("rule", r#"{"x": [1]}"#)?;
+    /// q.delete_patterns(&"rule")?;
     /// assert!(q.matches_for_event(br#"{"x":1}"#)?.is_empty());
+    ///
+    /// q.rebuild();
+    /// q.add_pattern("rule", r#"{"x": [2]}"#)?;
+    /// assert!(q.matches_for_event(br#"{"x":1}"#)?.is_empty());
+    /// assert_eq!(q.matches_for_event(br#"{"x":2}"#)?, ["rule"]);
     /// # Ok(())
     /// # }
     /// ```

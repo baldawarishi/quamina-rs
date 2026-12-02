@@ -93,6 +93,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> SharedQuamina<X> {
     /// through still publishes the changes made before it. If `f` panics, its
     /// changes so far are published by the next update.
     ///
+    /// Calling `update` again from inside `f` deadlocks. To replace a
+    /// pattern, see [`Quamina::delete_patterns`].
+    ///
     /// ```
     /// # use quamina::{Quamina, SharedQuamina};
     /// let shared = SharedQuamina::new(Quamina::new());
