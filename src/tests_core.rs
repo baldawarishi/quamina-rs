@@ -4510,6 +4510,109 @@ fn test_add_after_a_match_reaches_the_next_match() {
     }
 }
 
+/// A matcher frozen piece by piece, a match after every add, has to be the
+/// one a fresh replay of the same adds builds: same results, and under
+/// `BuiltForComfort` the same shape, which also catches a stale branch no
+/// event happens to reach.
+// MIRI SKIP RATIONALE: builds dozens of wildcard and regexp matchers, ~150s
+// under Miri. Coverage: test_add_after_a_match_reaches_the_next_match and
+// test_freeze_reuses_matchers_an_add_left_alone exercise the same caches.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_incremental_freeze_matches_a_fresh_replay() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    const STRINGS: [&str; 5] = ["x", "y", "xy", "yx", "X"];
+    const NUMBERS: [i32; 3] = [1, 5, 10];
+    const STEPS: usize = 60;
+    const EVENTS: usize = 24;
+
+    let clause = |rng: &mut StdRng, field: &str| {
+        let s = STRINGS[rng.random_range(0..STRINGS.len())];
+        let n = NUMBERS[rng.random_range(0..NUMBERS.len())];
+        let matcher = match rng.random_range(0..11) {
+            0 => format!(r#"["{s}"]"#),
+            1 => format!(r#"[{{"prefix": "{s}"}}]"#),
+            2 => format!(r#"[{{"suffix": "{s}"}}]"#),
+            3 => format!(r#"[{{"shellstyle": "{s}*"}}]"#),
+            4 => format!(r#"[{{"wildcard": "*{s}"}}]"#),
+            5 => format!(r#"[{{"anything-but": ["{s}"]}}]"#),
+            6 => format!(r#"[{{"equals-ignore-case": "{s}"}}]"#),
+            7 => format!(r#"[{{"numeric": [">", {n}]}}]"#),
+            8 => format!(r#"[{{"regexp": "{s}.*"}}]"#),
+            9 => format!(r#"[{n}, "{s}"]"#),
+            _ => format!(r#"[{{"exists": {}}}]"#, rng.random_bool(0.5)),
+        };
+        if field == "c" {
+            format!(r#""c": {{"d": {matcher}}}"#)
+        } else {
+            format!(r#""{field}": {matcher}"#)
+        }
+    };
+    let event = |rng: &mut StdRng| {
+        let mut fields = Vec::new();
+        for field in ["a", "b", "c", "e"] {
+            if rng.random_bool(0.7) {
+                let value = if rng.random_bool(0.3) {
+                    NUMBERS[rng.random_range(0..NUMBERS.len())].to_string()
+                } else {
+                    format!(r#""{}""#, STRINGS[rng.random_range(0..STRINGS.len())])
+                };
+                fields.push(if field == "c" {
+                    format!(r#""c": {{"d": {value}}}"#)
+                } else {
+                    format!(r#""{field}": {value}"#)
+                });
+            }
+        }
+        format!("{{{}}}", fields.join(", "))
+    };
+    let sorted = |mut hits: Vec<String>| {
+        hits.sort();
+        hits
+    };
+
+    for mode in [
+        MatcherBuildMode::BuiltForComfort,
+        MatcherBuildMode::BuiltForSpeed,
+    ] {
+        let mut rng = StdRng::seed_from_u64(227);
+        let events: Vec<String> = (0..EVENTS).map(|_| event(&mut rng)).collect();
+        let mut q = Quamina::<String>::new();
+        q.set_matcher_build_mode(mode);
+        for step in 0..STEPS {
+            let mut fields = ["a", "b", "c", "e"];
+            let count = rng.random_range(1..=3);
+            let clauses: Vec<String> = (0..count)
+                .map(|i| {
+                    let pick = rng.random_range(i..fields.len());
+                    fields.swap(i, pick);
+                    clause(&mut rng, fields[i])
+                })
+                .collect();
+            let pattern = format!("{{{}}}", clauses.join(", "));
+            q.add_pattern(format!("p{}", step % 20), &pattern).unwrap();
+
+            let fresh = q.clone();
+            for event in &events {
+                assert_eq!(
+                    sorted(q.matches_for_event(event.as_bytes()).unwrap()),
+                    sorted(fresh.matches_for_event(event.as_bytes()).unwrap()),
+                    "{mode:?} step {step}, after {pattern}, on {event}"
+                );
+            }
+            if mode == MatcherBuildMode::BuiltForComfort {
+                assert_eq!(
+                    q.matcher_stats(),
+                    fresh.matcher_stats(),
+                    "step {step}, after {pattern}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_freeze_reuses_matchers_an_add_left_alone() {
     let mut q = Quamina::new();

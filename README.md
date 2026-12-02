@@ -292,18 +292,22 @@ match q.add_pattern("bad", r#"{"x": "not-an-array"}"#) {
 
 Share one `Quamina` instance across threads with `Arc`. Each thread uses its own matching buffers. Threads can call `matches_for_event()` at the same time without contending for a global match lock.
 
-`add_pattern` needs mutable access. To change patterns while other threads match, use `SharedQuamina`. Its matches read the last published snapshot without taking a lock, so they never wait for an update. Updates run one at a time and publish once each:
+`add_pattern` needs mutable access. To change patterns while other threads match, use `SharedQuamina`. Its matches read the last published snapshot and skip the writer's lock, so they never wait for an update. Updates run one at a time, and each publishes whatever its closure changed:
 
 ```rust
 use quamina::{Quamina, SharedQuamina};
 use std::sync::Arc;
 
 let shared = Arc::new(SharedQuamina::new(Quamina::new()));
-shared.update(|q| q.add_pattern("p1".to_string(), r#"{"status": ["active"]}"#))?;
+shared.update(|q| {
+    q.add_pattern("p1".to_string(), r#"{"status": ["active"]}"#)?;
+    // If this add fails, the update returns its error, but p1 is still published.
+    q.add_pattern("p2".to_string(), r#"{"status": ["pending"]}"#)
+})?;
 let hits = shared.matches_for_event(br#"{"status": "active"}"#)?;
 ```
 
-A `RwLock<Quamina>` also works. With it, matches wait while patterns change, and the first match after a change freezes it while the others wait. In `benches/concurrent_update.rs`, with one thread changing patterns as fast as it can, `SharedQuamina` served over 20 times as many matches with p99 latency about 100 times lower.
+A `RwLock<Quamina>` also works. With it, matches wait while patterns change, and the first match after a change freezes it while the others wait. In `benches/concurrent_update.rs`, with one thread changing patterns as fast as it can, `SharedQuamina` served over 15 times as many matches with p99 latency 70 to 300 times lower. The updating thread does the freezing instead. An update refreezes each field matcher it touched as a whole, so a field shared by thousands of patterns makes updates slow, especially under `BuiltForSpeed`. Batch changes into one update where you can.
 
 `clone()` rebuilds the automaton from its stored patterns. Cloning can take time when the matcher contains many patterns.
 

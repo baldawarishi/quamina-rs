@@ -3,6 +3,8 @@
 //! Compares `RwLock<Quamina>` with `SharedQuamina`. The writer deletes and
 //! re-adds a pattern each cycle and rebuilds every `REBUILD_EVERY` cycles,
 //! either flat out ("hot"), once a millisecond ("paced"), or not at all.
+//! Patterns spread over 20 fields, or all sit on one, where every update has
+//! to refreeze that field's whole value matcher.
 //!
 //! Run: `cargo bench --bench concurrent_update`
 //! Env: `QUAMINA_BENCH_SECS` (default 2) seconds per configuration.
@@ -13,12 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const PATTERNS: usize = 2000;
-const FIELDS: usize = 20;
 const EVENTS: usize = 256;
 const REBUILD_EVERY: usize = 100;
 
-fn pattern(i: usize) -> String {
-    let field = i % FIELDS;
+fn pattern(i: usize, fields: usize) -> String {
+    let field = i % fields;
     match i % 10 {
         8 => format!(r#"{{"f{field}": [{{"prefix": "v{i}"}}]}}"#),
         9 => format!(r#"{{"f{field}": [{{"shellstyle": "v*{i}"}}]}}"#),
@@ -26,35 +27,35 @@ fn pattern(i: usize) -> String {
     }
 }
 
-fn events() -> Vec<Vec<u8>> {
+fn events(fields: usize) -> Vec<Vec<u8>> {
     (0..EVENTS)
         .map(|e| {
-            let fields: Vec<String> = (0..FIELDS)
+            let members: Vec<String> = (0..fields)
                 .map(|f| {
                     let i = (e * 37 + f * 101) % PATTERNS;
                     // Land on a pattern for this field about half the time.
-                    let i = if e % 2 == 0 { i - i % FIELDS + f } else { i };
+                    let i = if e % 2 == 0 { i - i % fields + f } else { i };
                     format!(r#""f{f}": "v{i}""#)
                 })
                 .collect();
-            format!("{{{}}}", fields.join(", ")).into_bytes()
+            format!("{{{}}}", members.join(", ")).into_bytes()
         })
         .collect()
 }
 
-fn build() -> Quamina<String> {
+fn build(fields: usize) -> Quamina<String> {
     let mut q = Quamina::new();
     for i in 0..PATTERNS {
-        q.add_pattern(format!("p{i}"), &pattern(i)).unwrap();
+        q.add_pattern(format!("p{i}"), &pattern(i, fields)).unwrap();
     }
     q
 }
 
 /// Delete and re-add pattern `id`, then rebuild if `rebuild`.
-fn churn(q: &mut Quamina<String>, id: usize, rebuild: bool) {
+fn churn(q: &mut Quamina<String>, id: usize, fields: usize, rebuild: bool) {
     let key = format!("p{id}");
     q.delete_patterns(&key).unwrap();
-    q.add_pattern(key, &pattern(id)).unwrap();
+    q.add_pattern(key, &pattern(id, fields)).unwrap();
     if rebuild {
         q.rebuild();
     }
@@ -62,15 +63,15 @@ fn churn(q: &mut Quamina<String>, id: usize, rebuild: bool) {
 
 trait Target: Sync {
     fn matches(&self, event: &[u8]) -> usize;
-    fn churn(&self, id: usize, rebuild: bool);
+    fn churn(&self, id: usize, fields: usize, rebuild: bool);
 }
 
 impl Target for RwLock<Quamina<String>> {
     fn matches(&self, event: &[u8]) -> usize {
         self.read().matches_for_event(event).unwrap().len()
     }
-    fn churn(&self, id: usize, rebuild: bool) {
-        churn(&mut self.write(), id, rebuild);
+    fn churn(&self, id: usize, fields: usize, rebuild: bool) {
+        churn(&mut self.write(), id, fields, rebuild);
     }
 }
 
@@ -78,8 +79,8 @@ impl Target for SharedQuamina<String> {
     fn matches(&self, event: &[u8]) -> usize {
         self.matches_for_event(event).unwrap().len()
     }
-    fn churn(&self, id: usize, rebuild: bool) {
-        self.update(|q| churn(q, id, rebuild));
+    fn churn(&self, id: usize, fields: usize, rebuild: bool) {
+        self.update(|q| churn(q, id, fields, rebuild));
     }
 }
 
@@ -90,13 +91,20 @@ enum Writer {
     Hot,
 }
 
-/// Reads and writer cycles per second, and read latency percentiles in ns.
-fn run(target: &dyn Target, readers: usize, writer: Writer, dur: Duration) -> [u64; 5] {
-    let events = events();
+/// Reads per second, read latency p50, p99 and max in ns, and write latency
+/// p50 and p99 in µs.
+fn run(
+    target: &dyn Target,
+    fields: usize,
+    readers: usize,
+    writer: Writer,
+    dur: Duration,
+) -> [u64; 6] {
+    let events = events(fields);
     let stop = AtomicBool::new(false);
     let reads = AtomicUsize::new(0);
-    let cycles_done = AtomicUsize::new(0);
     let mut latencies: Vec<u64> = Vec::new();
+    let mut write_latencies: Vec<u64> = vec![0];
 
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..readers)
@@ -120,39 +128,47 @@ fn run(target: &dyn Target, readers: usize, writer: Writer, dur: Duration) -> [u
             })
             .collect();
 
-        if writer != Writer::None {
-            let (stop, cycles_done) = (&stop, &cycles_done);
+        let writer = (writer != Writer::None).then(|| {
+            let stop = &stop;
             s.spawn(move || {
+                let mut latencies = Vec::new();
                 let mut cycle = 0;
                 while !stop.load(Ordering::Relaxed) {
                     cycle += 1;
-                    target.churn((cycle * 7919) % PATTERNS, cycle % REBUILD_EVERY == 0);
+                    let t = Instant::now();
+                    let id = (cycle * 7919) % PATTERNS;
+                    target.churn(id, fields, cycle % REBUILD_EVERY == 0);
+                    latencies.push(u64::try_from(t.elapsed().as_micros()).unwrap());
                     if writer == Writer::Paced {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                cycles_done.store(cycle, Ordering::Relaxed);
-            });
-        }
+                latencies
+            })
+        });
 
         std::thread::sleep(dur);
         stop.store(true, Ordering::Relaxed);
         for h in handles {
             latencies.extend(h.join().unwrap());
         }
+        if let Some(h) = writer {
+            write_latencies = h.join().unwrap();
+        }
     });
 
-    latencies.sort_unstable();
-    let pct = |p: usize| latencies[(latencies.len() - 1) * p / 100];
-    let per_sec = |n: &AtomicUsize| {
-        u64::try_from(n.load(Ordering::Relaxed) as u128 * 1000 / dur.as_millis()).unwrap()
+    let pct = |latencies: &mut Vec<u64>, p: usize| {
+        latencies.sort_unstable();
+        latencies[(latencies.len() - 1) * p / 100]
     };
+    let reads = u64::try_from(reads.load(Ordering::Relaxed) as u128 * 1000 / dur.as_millis());
     [
-        per_sec(&reads),
-        pct(50),
-        pct(99),
-        *latencies.last().unwrap(),
-        per_sec(&cycles_done),
+        reads.unwrap(),
+        pct(&mut latencies, 50),
+        pct(&mut latencies, 99),
+        pct(&mut latencies, 100),
+        pct(&mut write_latencies, 50),
+        pct(&mut write_latencies, 99),
     ]
 }
 
@@ -164,20 +180,34 @@ fn main() {
     let dur = Duration::from_secs_f64(secs);
 
     println!(
-        "{:<7} {:>7} {:<6} {:>10} {:>8} {:>8} {:>10} {:>8}",
-        "target", "readers", "writer", "reads/s", "p50 ns", "p99 ns", "max ns", "writes/s"
+        "{:<7} {:>6} {:>7} {:<6} {:>10} {:>8} {:>8} {:>10} {:>9} {:>9}",
+        "target",
+        "fields",
+        "readers",
+        "writer",
+        "reads/s",
+        "p50 ns",
+        "p99 ns",
+        "max ns",
+        "write p50",
+        "write p99"
     );
-    for readers in [1, 3] {
-        for writer in [Writer::None, Writer::Paced, Writer::Hot] {
-            let rwlock = RwLock::new(build());
-            let shared = SharedQuamina::new(build());
-            let targets: [(&str, &dyn Target); 2] = [("rwlock", &rwlock), ("shared", &shared)];
-            for (name, target) in targets {
-                let [reads, p50, p99, max, cycles_done] = run(target, readers, writer, dur);
-                println!(
-                    "{name:<7} {readers:>7} {:<6} {reads:>10} {p50:>8} {p99:>8} {max:>10} {cycles_done:>8}",
-                    format!("{writer:?}").to_lowercase(),
-                );
+    for fields in [20, 1] {
+        for readers in [1, 3] {
+            for writer in [Writer::None, Writer::Paced, Writer::Hot] {
+                let rwlock = RwLock::new(build(fields));
+                let shared = SharedQuamina::new(build(fields));
+                let targets: [(&str, &dyn Target); 2] = [("rwlock", &rwlock), ("shared", &shared)];
+                for (name, target) in targets {
+                    let [reads, p50, p99, max, w50, w99] =
+                        run(target, fields, readers, writer, dur);
+                    println!(
+                        "{name:<7} {fields:>6} {readers:>7} {:<6} {reads:>10} {p50:>8} {p99:>8} {max:>10} {:>9} {:>9}",
+                        format!("{writer:?}").to_lowercase(),
+                        format!("{w50}µs"),
+                        format!("{w99}µs"),
+                    );
+                }
             }
         }
     }
