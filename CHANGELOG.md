@@ -6,40 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/blob/master/CHANGELOG.md).
 
-## [Unreleased]
+## [0.8.0] — 2026-12-02
 
 ### Added
-- `SharedQuamina`, for matching from many threads while another changes patterns: matches read a published snapshot without locking, and `update(|q| ...)` changes patterns through a `&mut Quamina` and publishes once (#227)
-- `add_pattern` and `matches_for_event` return the new `QuaminaError::Panicked` instead of panicking, like Go's `recover()` in `AddPattern` and `MatchesForEvent`; a custom flattener's panics still unwind, and a caught match panic empties the lazy DFA caches in case one was mid-update
-
-### Fixed
-- A pattern field whose name contains a `.`, like `{"a.b": ["x"]}`, matches that field; the dot used to be read as a path separator, so the pattern matched nothing (#231)
-- An event whose field names or matched string values hold invalid UTF-8 is rejected with `QuaminaError::InvalidUtf8`; a loop like `.*` used to skip over a stray byte that stepping through, as `a.*` does, stops on, so the two disagreed
-- A `\u` escape for an unpaired UTF-16 surrogate half is rejected with `QuaminaError::InvalidUtf8`, where a low half used to become invalid UTF-8 bytes and a high half was dropped, along with the escape after it when that wasn't a low half; this departs from Go, which keeps them
-- Deeply nested patterns, regexps and events no longer overflow the stack and abort the process; regexp groups nest without limit, patterns up to `max_pattern_depth`, and events to any depth (ported from Go a4e063e)
-- Match `-0` as zero, so `[0]` matches an event's `-0` and `[-0]` matches `0` (ported from Go 5806547)
-- Reading a regexp's characters takes linear time; each one used to re-validate the rest of the string
-- A lookbehind whose repeats overflow its fixed length is rejected instead of panicking in debug builds
-- Debug-formatting a deeply nested regexp or `SegmentsTree` no longer overflows the stack; output stops after 64 levels
-- A pattern field under an empty top-level member name, like `{"": {"x": [1]}}`, matches that path as in Go instead of the top-level `x`
-- Stop treating a regexp `{1,100}` as `+` and `{0,100}` as `*`, and let `{n,}` match more than 100 repetitions (ported from Go 797e711)
-- Reject events with a literal that runs on, like `trueish`, instead of reading it as `true` (ported from Go 74ba31b)
-- Read `[^a-[b]]` as XSD does: everything outside `a`, minus `b`
-- Reject a regexp that ends part way through an atom, like `~p{L` or `[~p{L`, instead of silently dropping the unfinished atom
-- Accept a word boundary beside a group that matches once, like `.*~b(~w+)~b`, instead of rejecting it as impossible
-- A `[^x]+` loop no longer skips past characters the rest of the regexp needs, so `[^x]+x` matches `ax` and `[^x]+ax` matches `bax`
-- `~p{..}` and `~P{..}` cover every code point of their Unicode 17.0 general category; `~p{Lu}` missed letters such as `Ā`, and `~p{Cn}` matched nothing
+- `SharedQuamina`: many threads match while one thread changes patterns; matches read a published snapshot without a lock, and `update(|q| ...)` changes patterns through a `&mut Quamina` and publishes once (#227)
+- `add_pattern` and `matches_for_event` catch a panic and return `QuaminaError::Panicked`, as Go's `AddPattern` and `MatchesForEvent` do; after a panic in `add_pattern`, call `rebuild()` to drop the partial pattern, and a panic in a custom flattener still unwinds to you
 
 ### Changed
-- The first match after an add refreezes only the matchers the add changed rather than the whole automaton; adding one pattern and then matching is about 20x faster with 2,000 patterns
-- A regexp character class spanning many multi-byte characters, like `[^a]` or `~S`, shares its UTF-8 continuation states, so it builds hundreds of times faster and stays well inside the arena byte budget
-- Commit `Cargo.lock` so local builds, CI, and audits resolve the same dependency versions (#195)
-- `max_pattern_depth` defaults to 10000, Go's JSON nesting limit, up from 256
-- The arena byte budget applies while a regexp's automaton is built, not only once it is finished, so `((a{99}){99}){99}` is refused at about the budget instead of after building 150 MB; a long alternation whose build passes the budget is refused even if the finished automaton would fit
+- A match after an add refreezes only the matchers that the add changed, not the full automaton; with 2,000 patterns, an add followed by a match is about 20x faster
+- A regexp character class with many multi-byte characters, like `[^a]` or `~S`, shares its UTF-8 continuation states, so it builds hundreds of times faster and stays well inside the arena byte budget
+- The arena byte budget applies while a regexp automaton builds, not only when it is complete; `((a{99}){99}){99}` fails near the budget instead of after it builds 150 MB, and a long alternation whose build goes over the budget fails even if the complete automaton would fit
+- `max_pattern_depth` defaults to 10000, Go's JSON nesting limit (was 256)
+- `Cargo.lock` is in the repository, so local builds, CI and audits use the same dependency versions (#195)
+- Synced Go upstream through e827e87
+
+### Fixed
+- A pattern field name with a `.`, like `{"a.b": ["x"]}`, matches that field; before, the dot was read as a path separator and the pattern matched nothing (#231)
+- An event whose field names or matched string values contain invalid UTF-8 fails with `QuaminaError::InvalidUtf8`; before, `.*` skipped a stray byte that `a.*` stopped on, so the two gave different results
+- A `\u` escape for an unpaired UTF-16 surrogate fails with `QuaminaError::InvalidUtf8`; before, a low half became invalid UTF-8 and a high half was dropped, sometimes with the escape after it; Go keeps unpaired surrogates
+- Deeply nested patterns, regexps and events do not overflow the stack; regexp groups nest without limit, patterns to `max_pattern_depth`, and events to any depth (ported from Go a4e063e)
+- `-0` matches as zero, so `[0]` matches an event's `-0` and `[-0]` matches `0` (ported from Go 5806547)
+- Reading a regexp's characters takes linear time; before, each character validated the rest of the string again
+- A lookbehind whose repeats overflow its fixed length fails instead of panicking in debug builds
+- Debug output of a deeply nested regexp or `SegmentsTree` does not overflow the stack; it stops after 64 levels
+- A pattern field under an empty top-level name, like `{"": {"x": [1]}}`, matches that path, as in Go; before, it matched the top-level `x`
+- A regexp `{1,100}` is not read as `+`, or `{0,100}` as `*`, and `{n,}` matches more than 100 repetitions (ported from Go 797e711)
+- An event with a literal that runs on, like `trueish`, fails; before, it was read as `true` (ported from Go 74ba31b)
+- `[^a-[b]]` means what XSD says: everything outside `a`, minus `b`
+- A regexp that ends partway through an atom, like `~p{L` or `[~p{L`, fails; before, the incomplete atom was dropped
+- A word boundary next to a group that matches once, like `.*~b(~w+)~b`, is accepted; before, it was rejected as impossible
+- A `[^x]+` loop does not skip characters that the rest of the regexp needs, so `[^x]+x` matches `ax` and `[^x]+ax` matches `bax`
+- `~p{..}` and `~P{..}` cover every code point of their Unicode 17.0 general category; before, `~p{Lu}` missed letters such as `Ā`, and `~p{Cn}` matched nothing
 
 ### Breaking
-- `QuaminaError` is `#[non_exhaustive]`, so matches on it need a wildcard arm
-- `regexp::QuantifiedAtom::subtree` is an `Option<RegexpSubtree>` (was `Option<RegexpRoot>`), which derefs to the root and drops it without recursing
+- `QuaminaError` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm
+- `regexp::QuantifiedAtom::subtree` is an `Option<RegexpSubtree>` (was `Option<RegexpRoot>`); it derefs to the root and drops it without recursion
+- `Quamina::pruner_stats` is not a `const fn`
 
 ## [0.7.0] — 2026-08-03
 
