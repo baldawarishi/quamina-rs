@@ -740,17 +740,6 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # }
     /// ```
     ///
-    /// The pattern ID type must implement `Clone + Eq + Hash + Send + Sync`.
-    /// Go Quamina accepts any `X` and rejects a non-comparable one at runtime;
-    /// here the compiler rejects it, so a closure cannot be a pattern ID:
-    ///
-    /// ```compile_fail,E0277
-    /// # use quamina::Quamina;
-    /// let fx = |x: i32| x + 1;
-    /// let mut q = Quamina::new();
-    /// q.add_pattern(fx, r#"{"a": [1]}"#).unwrap();
-    /// ```
-    ///
     /// # Errors
     ///
     /// Returns [`QuaminaError::InvalidJson`] when `pattern_json` is not

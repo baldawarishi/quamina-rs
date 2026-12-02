@@ -248,7 +248,7 @@ let q = QuaminaBuilder::<String>::new()
     .with_auto_rebuild(true)
     .build()?;
 
-// With custom ID type
+// With a custom ID type. The type must implement Clone, Eq, Hash, Send and Sync.
 let q = Quamina::<u64>::new();
 
 // With custom pattern complexity limits
@@ -267,8 +267,6 @@ q.add_pattern("my-rule", r#"{"x": [1]}"#)?;
 q.delete_patterns(&"my-rule")?;
 q.clear();
 ```
-
-The first argument to `add_pattern` is the pattern ID that matching returns. Its type must implement `Clone + Eq + Hash + Send + Sync`. Go Quamina checks that its ID is comparable at runtime; Rust checks these bounds at compile time.
 
 ### Match an event
 
