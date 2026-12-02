@@ -1319,8 +1319,6 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
     /// As in Go's `matchesForFields`, a panic here becomes an error. This
     /// includes panics in `Clone`, `Hash` and `Eq` of `X`. Flattening is
     /// outside, as in Go, so a panic in a custom flattener goes to the caller.
-    /// After a panic, this empties the lazy DFA caches, because a panic can
-    /// stop one mid-update. `bufs` needs no reset: each match clears it first.
     fn match_fields<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
         root: impl FnOnce() -> R,
@@ -1335,6 +1333,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
             self.filter_deleted(raw_matches)
         }))
         .map_err(|payload| {
+            // A panic can stop a lazy DFA cache mid-update, so empty them all.
+            // (`bufs` needs no reset: each match clears it first. If `root()`
+            // panicked, there is no root.)
             if let Some(root) = &frozen {
                 ThreadSafeCoreMatcher::reset_lazy_dfas(root);
             }
