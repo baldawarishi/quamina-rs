@@ -357,14 +357,14 @@ fn test_rebuild_after_delete() {
     assert_eq!(q.pattern_count(), 2);
 
     // p1 is in deleted set
-    assert!(q.deleted_patterns.contains(&"p1"));
+    assert!(q.matching.deleted_patterns.contains(&"p1"));
 
     // Rebuild should purge deleted patterns
     let purged = q.rebuild();
     assert_eq!(purged, 1);
 
     // After rebuild, deleted set is clear
-    assert!(q.deleted_patterns.is_empty());
+    assert!(q.matching.deleted_patterns.is_empty());
     assert_eq!(q.pattern_count(), 2);
 
     // p2 and p3 still work
@@ -651,7 +651,7 @@ fn test_should_rebuild_boundary() {
     use super::PrunerStats;
 
     // Below threshold: 999 total, high ratio → should NOT rebuild
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
     stats.add_emitted(599);
     stats.add_filtered(400);
     // total = 999, ratio = 400/599 = 0.67 > 0.2, but under minimum
@@ -661,22 +661,22 @@ fn test_should_rebuild_boundary() {
     stats.add_emitted(1); // now emitted=600, filtered=400, total=1000
     assert!(stats.should_rebuild());
 
-    // Reset and test just above threshold
-    stats.reset();
+    // Just above threshold
+    let stats = PrunerStats::default();
     stats.add_emitted(601);
     stats.add_filtered(400);
     // total = 1001, ratio = 400/601 = 0.67 > 0.2
     assert!(stats.should_rebuild());
 
     // Above threshold but ratio below 0.2 → should NOT rebuild
-    stats.reset();
+    let stats = PrunerStats::default();
     stats.add_emitted(900);
     stats.add_filtered(100);
     // total = 1000, ratio = 100/900 = 0.11 < 0.2
     assert!(!stats.should_rebuild());
 
     // Exactly at ratio boundary: ratio == 0.2 → should NOT rebuild (strict >)
-    stats.reset();
+    let stats = PrunerStats::default();
     stats.add_emitted(1000);
     stats.add_filtered(200);
     // total = 1200 > 1000 threshold, ratio = 200/1000 = 0.2 exactly
@@ -690,7 +690,7 @@ fn test_should_rebuild_boundary() {
 fn test_pruner_stats_clone() {
     use super::PrunerStats;
 
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
     stats.add_emitted(42);
     stats.add_filtered(17);
 
@@ -970,6 +970,29 @@ fn test_match_panic_becomes_error_and_matching_continues() {
         [0, 1],
         "a caught panic must not break later matches"
     );
+}
+
+/// After an add, a freeze is pending, and a freeze clones ids. A bad event
+/// fails before the freeze starts. A good event starts the freeze and gets its
+/// panic as an error.
+#[test]
+fn test_bad_event_is_refused_before_a_pending_freeze() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let budget = std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+    let mut q = Quamina::new();
+    let id = FragileId {
+        id: 0,
+        budget: std::sync::Arc::clone(&budget),
+    };
+    q.add_pattern(id, r#"{"a": ["x"]}"#).unwrap();
+
+    budget.store(0, Relaxed);
+    let bad = q.matches_for_event(b"{").unwrap_err();
+    let good = q.matches_for_event(br#"{"a":"x"}"#).unwrap_err();
+    budget.store(usize::MAX, Relaxed);
+    assert!(matches!(bad, QuaminaError::InvalidJson(_)), "{bad}");
+    assert!(matches!(good, QuaminaError::Panicked(_)), "{good}");
+    assert_eq!(q.matches_for_event(br#"{"a":"x"}"#).unwrap().len(), 1);
 }
 
 /// With a pattern deleted, every hit is also looked up among the deleted IDs,
@@ -2840,14 +2863,13 @@ fn test_flatten_only_untracked_fields_ignored() {
 // PrunerStats tests
 // ============================================================================
 
-/// Verify that add_emitted, add_filtered, emitted, filtered, and reset all
-/// behave correctly — initial values are zero, counters accumulate, and
-/// reset zeroes both.
+/// Verify that add_emitted, add_filtered, emitted and filtered behave
+/// correctly — initial values are zero and counters accumulate.
 #[test]
 fn test_pruner_stats_unit_add_and_read() {
     use super::PrunerStats;
 
-    let stats = PrunerStats::new();
+    let stats = PrunerStats::default();
 
     // Initial state: both zero
     assert_eq!(stats.emitted(), 0, "initial emitted must be 0");
@@ -2873,11 +2895,6 @@ fn test_pruner_stats_unit_add_and_read() {
 
     stats.add_filtered(4);
     assert_eq!(stats.filtered(), 7, "filtered must accumulate to 7");
-
-    // reset must zero both counters
-    stats.reset();
-    assert_eq!(stats.emitted(), 0, "emitted must be 0 after reset");
-    assert_eq!(stats.filtered(), 0, "filtered must be 0 after reset");
 }
 
 /// Exhaustive boundary tests for should_rebuild: covers the 1000-activity
@@ -2889,12 +2906,12 @@ fn test_should_rebuild_boundary_cases() {
     use super::PrunerStats;
 
     // No activity → should NOT rebuild
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     assert!(!s.should_rebuild(), "no activity: must not rebuild");
 
     // Below 1000 threshold with high ratio → should NOT rebuild
     // total = 999 < 1000
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(500);
     s.add_filtered(499);
     assert!(
@@ -2904,14 +2921,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Exactly at 1000 threshold with high ratio → SHOULD rebuild
     // total = 1000, ratio = 400/600 = 0.67 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(600);
     s.add_filtered(400);
     assert!(s.should_rebuild(), "total=1000, ratio=0.67: must rebuild");
 
     // Above threshold but low ratio → should NOT rebuild
     // total = 1000, ratio = 100/900 = 0.111 < 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(900);
     s.add_filtered(100);
     assert!(
@@ -2921,7 +2938,7 @@ fn test_should_rebuild_boundary_cases() {
 
     // Ratio exactly 0.2 → should NOT rebuild (strict >)
     // total = 1200, ratio = 200/1000 = 0.2 exactly
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1000);
     s.add_filtered(200);
     assert!(
@@ -2931,14 +2948,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Ratio just above 0.2 → SHOULD rebuild
     // total = 1201, ratio = 201/1000 = 0.201 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1000);
     s.add_filtered(201);
     assert!(s.should_rebuild(), "ratio=0.201 above 0.2: must rebuild");
 
     // emitted == 0 → should NOT rebuild (division by zero guard)
     // total = 1500 but emitted == 0
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_filtered(1500);
     assert!(
         !s.should_rebuild(),
@@ -2947,14 +2964,14 @@ fn test_should_rebuild_boundary_cases() {
 
     // Both operands contribute to threshold: 600+500=1100 >= 1000
     // ratio = 500/600 = 0.83 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(600);
     s.add_filtered(500);
     assert!(s.should_rebuild(), "total=1100, ratio=0.83: must rebuild");
 
     // Asymmetric operands: 1+999=1000 >= 1000
     // ratio = 999/1 = 999.0 > 0.2
-    let s = PrunerStats::new();
+    let s = PrunerStats::default();
     s.add_emitted(1);
     s.add_filtered(999);
     assert!(s.should_rebuild(), "total=1000, emitted=1: must rebuild");
@@ -4452,6 +4469,164 @@ fn test_build_mode_change_refreezes_existing_patterns() {
         "switching back must give the NFA again, the conversion having been \
          applied to a copy",
     );
+}
+
+/// A freeze does again only the matchers that an add changed. Each change that
+/// an add makes must reach the next match.
+#[test]
+fn test_add_after_a_match_reaches_the_next_match() {
+    let cases = [
+        // The same terminal state gains a match.
+        (r#"{"a": ["x"]}"#, r#"{"a": ["x"]}"#, r#"{"a": "x"}"#),
+        // A value matcher gains a string.
+        (r#"{"a": ["x"]}"#, r#"{"a": ["y"]}"#, r#"{"a": "y"}"#),
+        // A value matcher gains a prefix.
+        (
+            r#"{"a": [{"prefix": "x"}]}"#,
+            r#"{"a": [{"prefix": "y"}]}"#,
+            r#"{"a": "yz"}"#,
+        ),
+        // The root gains a field.
+        (r#"{"a": ["x"]}"#, r#"{"b": ["y"]}"#, r#"{"b": "y"}"#),
+        // The root gains an exists transition.
+        (
+            r#"{"a": [{"exists": true}]}"#,
+            r#"{"b": [{"exists": true}]}"#,
+            r#"{"b": 1}"#,
+        ),
+        // A state below the root gains a field.
+        (
+            r#"{"a": ["x"], "b": ["y"]}"#,
+            r#"{"a": ["x"], "c": ["z"]}"#,
+            r#"{"a": "x", "c": "z"}"#,
+        ),
+    ];
+    for (first, second, event) in cases {
+        let mut q = Quamina::new();
+        q.add_pattern("first", first).unwrap();
+        q.matches_for_event(event.as_bytes()).unwrap();
+        q.add_pattern("second", second).unwrap();
+        let hits = q.matches_for_event(event.as_bytes()).unwrap();
+        assert!(hits.contains(&"second"), "{first} then {second}: {hits:?}");
+    }
+}
+
+/// Match after each add, so each freeze uses the caches, and compare with a
+/// fresh replay of the same adds. The results must be the same. In
+/// `BuiltForComfort`, the matcher stats must also be the same: this finds a
+/// stale branch that no event gets to.
+// MIRI SKIP RATIONALE: builds dozens of wildcard and regexp matchers, ~150s
+// under Miri. Coverage: test_add_after_a_match_reaches_the_next_match and
+// test_freeze_reuses_matchers_an_add_left_alone exercise the same caches.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_incremental_freeze_matches_a_fresh_replay() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    const STRINGS: [&str; 5] = ["x", "y", "xy", "yx", "X"];
+    const NUMBERS: [i32; 3] = [1, 5, 10];
+    const STEPS: usize = 60;
+    const EVENTS: usize = 24;
+
+    let clause = |rng: &mut StdRng, field: &str| {
+        let s = STRINGS[rng.random_range(0..STRINGS.len())];
+        let n = NUMBERS[rng.random_range(0..NUMBERS.len())];
+        let matcher = match rng.random_range(0..11) {
+            0 => format!(r#"["{s}"]"#),
+            1 => format!(r#"[{{"prefix": "{s}"}}]"#),
+            2 => format!(r#"[{{"suffix": "{s}"}}]"#),
+            3 => format!(r#"[{{"shellstyle": "{s}*"}}]"#),
+            4 => format!(r#"[{{"wildcard": "*{s}"}}]"#),
+            5 => format!(r#"[{{"anything-but": ["{s}"]}}]"#),
+            6 => format!(r#"[{{"equals-ignore-case": "{s}"}}]"#),
+            7 => format!(r#"[{{"numeric": [">", {n}]}}]"#),
+            8 => format!(r#"[{{"regexp": "{s}.*"}}]"#),
+            9 => format!(r#"[{n}, "{s}"]"#),
+            _ => format!(r#"[{{"exists": {}}}]"#, rng.random_bool(0.5)),
+        };
+        if field == "c" {
+            format!(r#""c": {{"d": {matcher}}}"#)
+        } else {
+            format!(r#""{field}": {matcher}"#)
+        }
+    };
+    let event = |rng: &mut StdRng| {
+        let mut fields = Vec::new();
+        for field in ["a", "b", "c", "e"] {
+            if rng.random_bool(0.7) {
+                let value = if rng.random_bool(0.3) {
+                    NUMBERS[rng.random_range(0..NUMBERS.len())].to_string()
+                } else {
+                    format!(r#""{}""#, STRINGS[rng.random_range(0..STRINGS.len())])
+                };
+                fields.push(if field == "c" {
+                    format!(r#""c": {{"d": {value}}}"#)
+                } else {
+                    format!(r#""{field}": {value}"#)
+                });
+            }
+        }
+        format!("{{{}}}", fields.join(", "))
+    };
+    let sorted = |mut hits: Vec<String>| {
+        hits.sort();
+        hits
+    };
+
+    for mode in [
+        MatcherBuildMode::BuiltForComfort,
+        MatcherBuildMode::BuiltForSpeed,
+    ] {
+        let mut rng = StdRng::seed_from_u64(227);
+        let events: Vec<String> = (0..EVENTS).map(|_| event(&mut rng)).collect();
+        let mut q = Quamina::<String>::new();
+        q.set_matcher_build_mode(mode);
+        for step in 0..STEPS {
+            let mut fields = ["a", "b", "c", "e"];
+            let count = rng.random_range(1..=3);
+            let clauses: Vec<String> = (0..count)
+                .map(|i| {
+                    let pick = rng.random_range(i..fields.len());
+                    fields.swap(i, pick);
+                    clause(&mut rng, fields[i])
+                })
+                .collect();
+            let pattern = format!("{{{}}}", clauses.join(", "));
+            q.add_pattern(format!("p{}", step % 20), &pattern).unwrap();
+
+            let fresh = q.clone();
+            for event in &events {
+                assert_eq!(
+                    sorted(q.matches_for_event(event.as_bytes()).unwrap()),
+                    sorted(fresh.matches_for_event(event.as_bytes()).unwrap()),
+                    "{mode:?} step {step}, after {pattern}, on {event}"
+                );
+            }
+            if mode == MatcherBuildMode::BuiltForComfort {
+                assert_eq!(
+                    q.matcher_stats(),
+                    fresh.matcher_stats(),
+                    "step {step}, after {pattern}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_freeze_reuses_matchers_an_add_left_alone() {
+    let mut q = Quamina::new();
+    q.add_pattern("a", r#"{"a": ["x"]}"#).unwrap();
+    q.add_pattern("b", r#"{"b": ["y"]}"#).unwrap();
+    let before = std::sync::Arc::clone(&q.automaton().frozen_root());
+    q.add_pattern("a2", r#"{"a": ["z"]}"#).unwrap();
+    let after = std::sync::Arc::clone(&q.automaton().frozen_root());
+
+    let same =
+        |path: &str| std::sync::Arc::ptr_eq(&before.transitions[path], &after.transitions[path]);
+    assert!(!same("a"), "the matcher the add changed must be refrozen");
+    assert!(same("b"), "the matcher the add left alone must be reused");
 }
 
 #[test]

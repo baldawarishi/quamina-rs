@@ -252,6 +252,20 @@ impl SegmentsTree {
         }
     }
 
+    /// Whether `path` was added. If so, adding it again changes nothing.
+    #[must_use]
+    pub fn contains(&self, path: &str) -> bool {
+        let (parents, field) = path
+            .rsplit_once(SEGMENT_SEPARATOR)
+            .map_or((None, path), |(parents, field)| (Some(parents), field));
+        let mut node = Some(self);
+        for segment in parents.into_iter().flat_map(|p| p.split(SEGMENT_SEPARATOR)) {
+            node = node.and_then(|n| n.get(segment.as_bytes()));
+        }
+        node.and_then(|n| n.path_for_segment(field.as_bytes()))
+            .is_some()
+    }
+
     /// Insert or update a field entry, maintaining the field_count.
     fn insert_field(&mut self, key: String, path_arc: Arc<[u8]>) {
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -479,6 +493,20 @@ mod tests {
 
         assert_eq!(tree.fields_count(), 1);
         assert_eq!(tree.nodes_count(), 0);
+    }
+
+    #[test]
+    fn test_contains_only_added_paths() {
+        let mut tree = SegmentsTree::new();
+        tree.add("a");
+        tree.add("x\ny\nz");
+        for path in ["a", "x\ny\nz"] {
+            assert!(tree.contains(path), "{path:?}");
+        }
+        // Nodes on the way to a field aren't fields themselves.
+        for path in ["b", "x", "x\ny", "x\ny\nw", "a\nb", "x\nq\nz"] {
+            assert!(!tree.contains(path), "{path:?}");
+        }
     }
 
     #[test]

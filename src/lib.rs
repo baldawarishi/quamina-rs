@@ -19,6 +19,7 @@ pub mod numbits;
 pub mod regexp;
 #[doc(hidden)]
 pub mod segments_tree;
+mod shared;
 mod unicode_categories;
 mod unicode_category_tables;
 
@@ -31,8 +32,9 @@ mod kani_proofs;
 // Re-export flattener types for custom implementations
 pub use crate::flatten_json::ArrayPos;
 pub use crate::flattener::{Flattener, JsonFlattener, OwnedField, SegmentsTreeTracker};
+pub use crate::shared::SharedQuamina;
 
-use automaton::{NfaBuffers, ThreadSafeCoreMatcher};
+use automaton::{FrozenFieldMatcher, NfaBuffers, ThreadSafeCoreMatcher};
 use json::Matcher;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -40,7 +42,9 @@ use segments_tree::SegmentsTree;
 use std::cell::RefCell;
 use std::fmt;
 use std::hash::Hash;
+use std::ops::Deref;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
@@ -60,15 +64,6 @@ pub struct PrunerStats {
 }
 
 impl PrunerStats {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn reset(&self) {
-        self.emitted.store(0, Ordering::Relaxed);
-        self.filtered.store(0, Ordering::Relaxed);
-    }
-
     fn add_emitted(&self, count: u64) {
         self.emitted.fetch_add(count, Ordering::Relaxed);
     }
@@ -621,11 +616,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> QuaminaBuilder<X> {
             ),
             pattern_defs: FxHashMap::default(),
             next_add_position: 0,
-            deleted_patterns: FxHashSet::default(),
             automaton_is_stale: false,
-            segments_tree: SegmentsTree::new(),
-            custom_flattener: self.custom_flattener.map(Mutex::new),
-            pruner_stats: PrunerStats::new(),
+            matching: MatchContext::new(self.custom_flattener),
             auto_rebuild_enabled: self.auto_rebuild_enabled,
             pattern_limits: self.pattern_limits,
         })
@@ -662,28 +654,22 @@ impl<X: Clone + Eq + Hash + Send + Sync> Default for QuaminaBuilder<X> {
 /// let q_clone = Arc::clone(&q);
 /// // Both can now be used for concurrent matching
 /// ```
+///
+/// To change patterns while other threads match, use [`SharedQuamina`].
 pub struct Quamina<X: Clone + Eq + Hash + Send + Sync = String> {
     /// Automaton-based matcher
     automaton: ThreadSafeCoreMatcher<X>,
     /// The live pattern definitions, and the source of truth for rebuilding
     /// and cloning. A delete drops its definitions from here, so an id in this
-    /// map is never also in `deleted_patterns`.
+    /// map is never also among the deleted patterns.
     pattern_defs: FxHashMap<X, Vec<StoredPattern>>,
     /// Stamp given to the next stored pattern, recording add order
     next_add_position: usize,
-    /// Ids whose definitions are gone but whose states the automaton still
-    /// holds, so their matches have to be filtered out of results until a
-    /// rebuild reclaims them. Adding an id again lifts the filter.
-    deleted_patterns: FxHashSet<X>,
     /// Whether the automaton holds states for definitions that are no longer
     /// live, which makes it bigger than a fresh build from `pattern_defs`.
     automaton_is_stale: bool,
-    /// Segments tree for fast field skipping during event parsing
-    segments_tree: SegmentsTree,
-    /// Custom flattener for non-JSON formats (if provided)
-    custom_flattener: Option<Mutex<Box<dyn flattener::Flattener>>>,
-    /// Statistics for auto-rebuild decisions
-    pruner_stats: PrunerStats,
+    /// What matching reads besides the automaton
+    matching: MatchContext<X>,
     /// Whether auto-rebuild is enabled (default: true)
     auto_rebuild_enabled: bool,
     /// Pattern complexity limits
@@ -696,21 +682,16 @@ impl<X: Clone + Eq + Hash + Send + Sync> Clone for Quamina<X> {
         // nothing left to reclaim and nothing to filter out.
         let (automaton, segments_tree) = self.build_from_live_patterns();
 
-        // Copy custom flattener if present
-        let custom_flattener = self.custom_flattener.as_ref().map(|f| {
-            let flattener = f.lock();
-            Mutex::new(flattener.copy())
-        });
+        let custom_flattener = self.matching.custom_flattener.as_ref();
+        let mut matching = MatchContext::new(custom_flattener.map(|f| f.lock().copy()));
+        matching.segments_tree = Arc::new(segments_tree);
 
         Self {
             automaton,
             pattern_defs: self.pattern_defs.clone(),
             next_add_position: self.next_add_position,
-            deleted_patterns: FxHashSet::default(),
             automaton_is_stale: false,
-            segments_tree,
-            custom_flattener,
-            pruner_stats: PrunerStats::new(),
+            matching,
             auto_rebuild_enabled: self.auto_rebuild_enabled,
             pattern_limits: self.pattern_limits.clone(),
         }
@@ -735,11 +716,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
             ),
             pattern_defs: FxHashMap::default(),
             next_add_position: 0,
-            deleted_patterns: FxHashSet::default(),
             automaton_is_stale: false,
-            segments_tree: SegmentsTree::new(),
-            custom_flattener: None,
-            pruner_stats: PrunerStats::new(),
+            matching: MatchContext::new(None),
             auto_rebuild_enabled: true,
             pattern_limits: limits,
         }
@@ -799,13 +777,23 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
             return Err(e);
         }
 
-        // Automaton accepted — now commit to bookkeeping state
-        for field_path in fields.keys() {
-            self.segments_tree.add(field_path);
+        // The automaton accepted the pattern. Change these only if necessary:
+        // if a SharedQuamina snapshot shares one, a change copies it.
+        let matching = &mut self.matching;
+        if fields
+            .keys()
+            .any(|path| !matching.segments_tree.contains(path))
+        {
+            let segments_tree = Arc::make_mut(&mut matching.segments_tree);
+            for field_path in fields.keys() {
+                segments_tree.add(field_path);
+            }
         }
 
         // If pattern was previously deleted, un-delete it
-        self.deleted_patterns.remove(&x);
+        if matching.deleted_patterns.contains(&x) {
+            Arc::make_mut(&mut matching.deleted_patterns).remove(&x);
+        }
 
         // Store pattern definition for cloning/rebuild
         self.pattern_defs.entry(x).or_default().push(StoredPattern {
@@ -849,78 +837,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// panicked, including in the `Clone`, `Hash` or `Eq` of a pattern ID. A
     /// panic in a custom flattener is not caught.
     pub fn matches_for_event(&self, event: &[u8]) -> Result<Vec<X>, QuaminaError> {
-        // Check if we have a custom flattener
-        if let Some(ref custom_flattener_mutex) = self.custom_flattener {
-            // Use custom flattener path
-            return self.matches_for_event_custom_flattener(event, custom_flattener_mutex);
-        }
-
-        // Default path: use thread-local flattener + NFA buffers (no Mutex overhead)
-        TL_FLATTENER.with(|flattener_cell| {
-            TL_NFA_BUFS.with(|bufs_cell| {
-                let mut flattener = flattener_cell.borrow_mut();
-                let mut bufs = bufs_cell.borrow_mut();
-
-                let streaming_fields = flattener.flatten(event, &self.segments_tree)?;
-                self.match_fields(streaming_fields, &mut bufs)
-            })
-        })
-    }
-
-    /// Match using a custom flattener (slower path with owned data)
-    fn matches_for_event_custom_flattener(
-        &self,
-        event: &[u8],
-        custom_flattener_mutex: &Mutex<Box<dyn flattener::Flattener>>,
-    ) -> Result<Vec<X>, QuaminaError> {
-        use std::sync::Arc;
-
-        // Get owned fields from custom flattener (still needs Mutex — user-provided)
-        let mut custom_flattener = custom_flattener_mutex.lock();
-        let owned_fields = custom_flattener.flatten(event, &self.segments_tree)?;
-        drop(custom_flattener); // Release lock early
-
-        // Convert OwnedField to flatten_json::Field with owned data
-        let mut streaming_fields: Vec<flatten_json::Field<'static>> = owned_fields
-            .into_iter()
-            .map(|f| flatten_json::Field {
-                path: Arc::from(f.path.as_slice()),
-                val: flatten_json::FieldValue::Owned(f.val),
-                array_trail: f.array_trail.into(),
-                is_number: f.is_number,
-            })
-            .collect();
-
-        // Get matches from automaton using thread-local NFA buffers
-        TL_NFA_BUFS.with(|bufs_cell| {
-            let mut bufs = bufs_cell.borrow_mut();
-            self.match_fields(&mut streaming_fields, &mut bufs)
-        })
-    }
-
-    /// Run a flattened event's fields through the automaton, sorted by path,
-    /// and drop the IDs of deleted patterns.
-    ///
-    /// Like Go's `matchesForFields`, a panic here becomes an error. That covers
-    /// the `Clone`, `Hash` and `Eq` of `X`, which matching and the deleted-ID
-    /// filter both call. Flattening stays outside, as in Go, so a custom
-    /// flattener's panic is its caller's. `bufs` is cleared at the start of
-    /// every match, so a panic leaves nothing in it for the next one, and the
-    /// lazy DFA caches matching fills are emptied in case one was mid-update.
-    fn match_fields(
-        &self,
-        fields: &mut [flatten_json::Field<'_>],
-        bufs: &mut NfaBuffers,
-    ) -> Result<Vec<X>, QuaminaError> {
-        panic::catch_unwind(AssertUnwindSafe(|| {
-            fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            let raw_matches = self.automaton.matches_for_fields_direct(fields, bufs);
-            self.filter_deleted_matches(raw_matches)
-        }))
-        .map_err(|payload| {
-            self.automaton.reset_lazy_dfas();
-            panicked("matches_for_event", payload.as_ref())
-        })
+        self.matching
+            .matches_for_event(|| self.automaton.frozen_root(), event)
     }
 
     /// Build a fresh automaton and segments tree from the live pattern
@@ -961,24 +879,6 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         (automaton, segments_tree)
     }
 
-    /// Remove soft-deleted patterns from raw match results and update pruner stats.
-    fn filter_deleted_matches(&self, raw_matches: Vec<X>) -> Vec<X> {
-        if self.deleted_patterns.is_empty() {
-            self.pruner_stats.add_emitted(raw_matches.len() as u64);
-            raw_matches
-        } else {
-            let raw_count = raw_matches.len();
-            let filtered: Vec<X> = raw_matches
-                .into_iter()
-                .filter(|x| !self.deleted_patterns.contains(x))
-                .collect();
-            let filtered_count = raw_count - filtered.len();
-            self.pruner_stats.add_emitted(filtered.len() as u64);
-            self.pruner_stats.add_filtered(filtered_count as u64);
-            filtered
-        }
-    }
-
     /// Access the underlying automaton (for direct matching without Mutex).
     #[doc(hidden)]
     pub const fn automaton(&self) -> &ThreadSafeCoreMatcher<X> {
@@ -987,8 +887,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 
     /// Access the segments tree (for direct flattening without Mutex).
     #[doc(hidden)]
-    pub const fn segments_tree(&self) -> &SegmentsTree {
-        &self.segments_tree
+    pub fn segments_tree(&self) -> &SegmentsTree {
+        &self.matching.segments_tree
     }
 
     /// Flatten an event without matching (for benchmarking)
@@ -996,7 +896,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     pub fn flatten_only(&self, event: &[u8]) -> Result<usize, QuaminaError> {
         TL_FLATTENER.with(|flattener_cell| {
             let mut flattener = flattener_cell.borrow_mut();
-            let fields = flattener.flatten(event, &self.segments_tree)?;
+            let fields = flattener.flatten(event, &self.matching.segments_tree)?;
             Ok(fields.len())
         })
     }
@@ -1004,7 +904,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// Mark all patterns with the given identifier as deleted.
     ///
     /// Deleted patterns are excluded from match results immediately, but
-    /// their automaton memory is not reclaimed until [`rebuild()`](Self::rebuild).
+    /// they stay in the automaton until [`rebuild()`](Self::rebuild). So adding
+    /// a deleted id again brings its old patterns back as well; to replace an
+    /// id's patterns, rebuild between the delete and the add.
     ///
     /// # Example
     ///
@@ -1012,9 +914,14 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # use quamina::Quamina;
     /// # fn main() -> Result<(), quamina::QuaminaError> {
     /// let mut q = Quamina::new();
-    /// q.add_pattern("temp", r#"{"x": [1]}"#)?;
-    /// q.delete_patterns(&"temp")?;
+    /// q.add_pattern("rule", r#"{"x": [1]}"#)?;
+    /// q.delete_patterns(&"rule")?;
     /// assert!(q.matches_for_event(br#"{"x":1}"#)?.is_empty());
+    ///
+    /// q.rebuild();
+    /// q.add_pattern("rule", r#"{"x": [2]}"#)?;
+    /// assert!(q.matches_for_event(br#"{"x":1}"#)?.is_empty());
+    /// assert_eq!(q.matches_for_event(br#"{"x":2}"#)?, ["rule"]);
     /// # Ok(())
     /// # }
     /// ```
@@ -1034,7 +941,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 
         // The automaton keeps the states it built for those definitions until a
         // rebuild, so its matches for this id have to be suppressed meanwhile.
-        self.deleted_patterns.insert(x.clone());
+        Arc::make_mut(&mut self.matching.deleted_patterns).insert(x.clone());
         self.automaton_is_stale = true;
 
         Ok(())
@@ -1094,8 +1001,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     }
 
     /// Get the pruner statistics
-    pub const fn pruner_stats(&self) -> &PrunerStats {
-        &self.pruner_stats
+    pub fn pruner_stats(&self) -> &PrunerStats {
+        &self.matching.pruner_stats
     }
 
     /// Get aggregate arena statistics across all frozen value matchers.
@@ -1208,13 +1115,12 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 
         let (new_automaton, new_segments_tree) = self.build_from_live_patterns();
 
-        let purged = self.deleted_patterns.len();
-        self.deleted_patterns.clear();
+        let purged = self.matching.deleted_patterns.len();
         self.automaton_is_stale = false;
-        self.pruner_stats.reset();
-
         self.automaton = new_automaton;
-        self.segments_tree = new_segments_tree;
+        self.matching.segments_tree = Arc::new(new_segments_tree);
+        self.matching.deleted_patterns = Arc::default();
+        self.matching.pruner_stats = Arc::default();
 
         purged
     }
@@ -1230,7 +1136,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// assert!(!q.should_rebuild());
     /// ```
     pub fn should_rebuild(&self) -> bool {
-        self.pruner_stats.should_rebuild()
+        self.matching.pruner_stats.should_rebuild()
     }
 
     /// Perform rebuild only when auto-rebuild is enabled and [`should_rebuild()`](Self::should_rebuild)
@@ -1248,7 +1154,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # }
     /// ```
     pub fn maybe_rebuild(&mut self) -> usize {
-        if self.auto_rebuild_enabled && self.pruner_stats.should_rebuild() {
+        if self.auto_rebuild_enabled && self.matching.pruner_stats.should_rebuild() {
             self.rebuild()
         } else {
             0
@@ -1277,10 +1183,10 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
         self.automaton.set_build_mode(build_mode);
         self.pattern_defs.clear();
         self.next_add_position = 0;
-        self.deleted_patterns.clear();
         self.automaton_is_stale = false;
-        self.segments_tree = SegmentsTree::new();
-        self.pruner_stats.reset();
+        self.matching.segments_tree = Arc::default();
+        self.matching.deleted_patterns = Arc::default();
+        self.matching.pruner_stats = Arc::default();
     }
 
     /// Returns a list of all active (non-deleted) pattern identifiers.
@@ -1316,6 +1222,143 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// ```
     pub fn contains_pattern(&self, id: &X) -> bool {
         self.pattern_defs.contains_key(id)
+    }
+}
+
+/// What a match reads besides the frozen automaton. Each part sits behind an
+/// `Arc`, so a [`SharedQuamina`] snapshot shares whatever an update leaves
+/// unchanged.
+struct MatchContext<X> {
+    /// Segments tree for fast field skipping during event parsing
+    segments_tree: Arc<SegmentsTree>,
+    /// Deleted ids that still have states in the automaton. Matching removes
+    /// them from results until a rebuild. Adding an id again removes it here.
+    deleted_patterns: Arc<FxHashSet<X>>,
+    /// Custom flattener for non-JSON formats (if provided)
+    custom_flattener: Option<Arc<Mutex<Box<dyn flattener::Flattener>>>>,
+    /// Statistics for auto-rebuild decisions. A rebuild or clear makes new
+    /// statistics, so matches on an older snapshot do not change them.
+    pruner_stats: Arc<PrunerStats>,
+}
+
+impl<X> Clone for MatchContext<X> {
+    fn clone(&self) -> Self {
+        Self {
+            segments_tree: Arc::clone(&self.segments_tree),
+            deleted_patterns: Arc::clone(&self.deleted_patterns),
+            custom_flattener: self.custom_flattener.clone(),
+            pruner_stats: Arc::clone(&self.pruner_stats),
+        }
+    }
+}
+
+impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
+    fn new(custom_flattener: Option<Box<dyn flattener::Flattener>>) -> Self {
+        Self {
+            segments_tree: Arc::default(),
+            deleted_patterns: Arc::default(),
+            custom_flattener: custom_flattener.map(|f| Arc::new(Mutex::new(f))),
+            pruner_stats: Arc::default(),
+        }
+    }
+
+    /// Match `event` against the automaton that `root` returns. `root` is
+    /// called only after `event` flattens, so a bad event does not wait for a
+    /// freeze.
+    fn matches_for_event<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
+        &self,
+        root: impl FnOnce() -> R,
+        event: &[u8],
+    ) -> Result<Vec<X>, QuaminaError> {
+        if let Some(ref custom_flattener_mutex) = self.custom_flattener {
+            return self.matches_for_event_custom_flattener(root, event, custom_flattener_mutex);
+        }
+
+        // Thread-local flattener and buffers: no lock.
+        TL_FLATTENER.with(|flattener_cell| {
+            TL_NFA_BUFS.with(|bufs_cell| {
+                let mut flattener = flattener_cell.borrow_mut();
+                let mut bufs = bufs_cell.borrow_mut();
+
+                let streaming_fields = flattener.flatten(event, &self.segments_tree)?;
+                self.match_fields(root, streaming_fields, &mut bufs)
+            })
+        })
+    }
+
+    /// Match with a custom flattener. Slower: it locks, and its fields are owned.
+    fn matches_for_event_custom_flattener<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
+        &self,
+        root: impl FnOnce() -> R,
+        event: &[u8],
+        custom_flattener_mutex: &Mutex<Box<dyn flattener::Flattener>>,
+    ) -> Result<Vec<X>, QuaminaError> {
+        let mut custom_flattener = custom_flattener_mutex.lock();
+        let owned_fields = custom_flattener.flatten(event, &*self.segments_tree)?;
+        drop(custom_flattener);
+
+        let mut streaming_fields: Vec<flatten_json::Field<'static>> = owned_fields
+            .into_iter()
+            .map(|f| flatten_json::Field {
+                path: Arc::from(f.path.as_slice()),
+                val: flatten_json::FieldValue::Owned(f.val),
+                array_trail: f.array_trail.into(),
+                is_number: f.is_number,
+            })
+            .collect();
+
+        TL_NFA_BUFS.with(|bufs_cell| {
+            let mut bufs = bufs_cell.borrow_mut();
+            self.match_fields(root, &mut streaming_fields, &mut bufs)
+        })
+    }
+
+    /// Sort the fields of a flattened event by path, match them, and remove the
+    /// ids of deleted patterns.
+    ///
+    /// As in Go's `matchesForFields`, a panic here becomes an error. This
+    /// includes panics in `Clone`, `Hash` and `Eq` of `X`. Flattening is
+    /// outside, as in Go, so a panic in a custom flattener goes to the caller.
+    fn match_fields<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
+        &self,
+        root: impl FnOnce() -> R,
+        fields: &mut [flatten_json::Field<'_>],
+        bufs: &mut NfaBuffers,
+    ) -> Result<Vec<X>, QuaminaError> {
+        let mut frozen = None;
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            let root = frozen.insert(root());
+            fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            let raw_matches = root.matches_for_fields(fields, bufs);
+            self.filter_deleted(raw_matches)
+        }))
+        .map_err(|payload| {
+            // A panic can stop a lazy DFA cache mid-update, so empty them all.
+            // (`bufs` needs no reset: each match clears it first. If `root()`
+            // panicked, there is no root.)
+            if let Some(root) = &frozen {
+                ThreadSafeCoreMatcher::reset_lazy_dfas(root);
+            }
+            panicked("matches_for_event", payload.as_ref())
+        })
+    }
+
+    /// Remove soft-deleted patterns from raw match results and update pruner stats.
+    fn filter_deleted(&self, raw_matches: Vec<X>) -> Vec<X> {
+        if self.deleted_patterns.is_empty() {
+            self.pruner_stats.add_emitted(raw_matches.len() as u64);
+            raw_matches
+        } else {
+            let raw_count = raw_matches.len();
+            let filtered: Vec<X> = raw_matches
+                .into_iter()
+                .filter(|x| !self.deleted_patterns.contains(x))
+                .collect();
+            let filtered_count = raw_count - filtered.len();
+            self.pruner_stats.add_emitted(filtered.len() as u64);
+            self.pruner_stats.add_filtered(filtered_count as u64);
+            filtered
+        }
     }
 }
 

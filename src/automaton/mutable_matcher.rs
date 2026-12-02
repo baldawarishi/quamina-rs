@@ -21,6 +21,7 @@ use super::arena::{
     traverse_arena_nfa,
 };
 use super::small_table::{FieldMatcher, NfaBuffers, TL_MATCH_BUFS};
+use super::thread_safe::{FrozenCache, FrozenFieldMatcher, FrozenValueMatcher};
 use crate::regexp::make_regexp_nfa_arena_within;
 
 /// Wrap a byte slice in quotes: `val` → `"val"`.
@@ -162,6 +163,9 @@ pub struct MutableFieldMatcher<X: Clone + Eq + std::hash::Hash> {
     pub exists_true: RefCell<FxHashMap<String, Rc<Self>>>,
     /// exists:false patterns - map from field path to next field matcher
     pub exists_false: RefCell<FxHashMap<String, Rc<Self>>>,
+    /// The last frozen form of this matcher. Each method that changes the
+    /// matcher must clear it: see [`FrozenCache`] for the rule.
+    pub(crate) frozen: FrozenCache<FrozenFieldMatcher<X>>,
 }
 
 impl<X: Clone + Eq + std::hash::Hash> MutableFieldMatcher<X> {
@@ -172,16 +176,19 @@ impl<X: Clone + Eq + std::hash::Hash> MutableFieldMatcher<X> {
             matches: RefCell::new(Vec::new()),
             exists_true: RefCell::new(FxHashMap::default()),
             exists_false: RefCell::new(FxHashMap::default()),
+            frozen: FrozenCache::default(),
         }
     }
 
     /// Add a match identifier to this state
     pub fn add_match(&self, x: X) {
+        self.frozen.clear();
         self.matches.borrow_mut().push(x);
     }
 
     /// Add an exists transition (true or false)
     pub fn add_exists(&self, exists: bool, path: &str) -> Rc<Self> {
+        self.frozen.clear();
         let map = if exists {
             &self.exists_true
         } else {
@@ -207,6 +214,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableFieldMatcher<X> {
     ) -> Result<Vec<Rc<Self>>, crate::QuaminaError> {
         use crate::json::Matcher;
 
+        self.frozen.clear();
         let mut transitions = self.transitions.borrow_mut();
         let vm = transitions
             .entry(path.to_string())
@@ -283,6 +291,9 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     /// Reused scratch for the epsilon-closure pass run on each pattern add, so its
     /// buffers are grown once and reused rather than reallocated per add.
     pub(crate) closure_scratch: RefCell<ClosureScratch>,
+    /// The last frozen form of this matcher. Each method that changes the
+    /// matcher must clear it: see [`FrozenCache`] for the rule.
+    pub(crate) frozen: FrozenCache<FrozenValueMatcher<X>>,
 }
 
 struct TakenSingleton<X: Clone + Eq + std::hash::Hash> {
@@ -328,6 +339,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             main_arena_is_nfa: RefCell::new(false),
             suffix_arena: RefCell::new(None),
             closure_scratch: RefCell::new(ClosureScratch::new()),
+            frozen: FrozenCache::default(),
         }
     }
 
@@ -648,6 +660,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
     ) -> Result<Rc<MutableFieldMatcher<X>>, crate::QuaminaError> {
         use crate::json::Matcher;
 
+        self.frozen.clear();
         match matcher {
             // Exact values are pre-quoted for strings in json.rs value_to_string().
             // Boolean/null values remain unquoted, matching flattener output.
@@ -705,6 +718,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         if values.is_empty() {
             return Ok(Rc::new(MutableFieldMatcher::new()));
         }
+        self.frozen.clear();
 
         // If only one value, use the normal path (singleton optimization)
         if values.len() == 1 {
