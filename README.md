@@ -268,6 +268,8 @@ q.delete_patterns(&"my-rule")?;
 q.clear();
 ```
 
+The first argument to `add_pattern` is the pattern ID that matching returns. Its type must implement `Clone + Eq + Hash + Send + Sync`. Go Quamina checks that its ID is comparable at runtime; Rust checks these bounds at compile time.
+
 ### Match an event
 
 ```rust
