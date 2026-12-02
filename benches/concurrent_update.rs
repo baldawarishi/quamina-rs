@@ -1,10 +1,10 @@
 //! Match throughput and latency while one thread keeps changing patterns.
 //!
-//! Compares `RwLock<Quamina>` with `SharedQuamina`. The writer deletes and
-//! re-adds a pattern each cycle and rebuilds every `REBUILD_EVERY` cycles,
-//! either flat out ("hot"), once a millisecond ("paced"), or not at all.
-//! Patterns spread over 20 fields, or all sit on one, where every update has
-//! to refreeze that field's whole value matcher.
+//! Compares `RwLock<Quamina>` with `SharedQuamina`. In each cycle, the writer
+//! deletes a pattern and adds it again. Every `REBUILD_EVERY` cycles, it also
+//! rebuilds. The writer runs without pause ("hot"), once each millisecond
+//! ("paced"), or not at all. The patterns use 20 fields, or only one field: then
+//! each update freezes the full value matcher of that field again.
 //!
 //! Run: `cargo bench --bench concurrent_update`
 //! Env: `QUAMINA_BENCH_SECS` (default 2) seconds per configuration.
@@ -33,7 +33,7 @@ fn events(fields: usize) -> Vec<Vec<u8>> {
             let members: Vec<String> = (0..fields)
                 .map(|f| {
                     let i = (e * 37 + f * 101) % PATTERNS;
-                    // Land on a pattern for this field about half the time.
+                    // About half of the values match a pattern on this field.
                     let i = if e % 2 == 0 { i - i % fields + f } else { i };
                     format!(r#""f{f}": "v{i}""#)
                 })

@@ -972,8 +972,9 @@ fn test_match_panic_becomes_error_and_matching_continues() {
     );
 }
 
-/// An add leaves a freeze pending, which clones IDs. A bad event is refused
-/// before that freeze runs, and a good one gets the freeze's panic as an error.
+/// After an add, a freeze is pending, and a freeze clones ids. A bad event
+/// fails before the freeze starts. A good event starts the freeze and gets its
+/// panic as an error.
 #[test]
 fn test_bad_event_is_refused_before_a_pending_freeze() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -4470,8 +4471,8 @@ fn test_build_mode_change_refreezes_existing_patterns() {
     );
 }
 
-/// A freeze redoes only the matchers an add changed, so whatever an add
-/// changed has to reach the next match.
+/// A freeze does again only the matchers that an add changed. Each change that
+/// an add makes must reach the next match.
 #[test]
 fn test_add_after_a_match_reaches_the_next_match() {
     let cases = [
@@ -4510,10 +4511,10 @@ fn test_add_after_a_match_reaches_the_next_match() {
     }
 }
 
-/// A matcher frozen piece by piece, a match after every add, has to be the
-/// one a fresh replay of the same adds builds: same results, and under
-/// `BuiltForComfort` the same shape, which also catches a stale branch no
-/// event happens to reach.
+/// Match after each add, so each freeze uses the caches, and compare with a
+/// fresh replay of the same adds. The results must be the same. In
+/// `BuiltForComfort`, the matcher stats must also be the same: this finds a
+/// stale branch that no event gets to.
 // MIRI SKIP RATIONALE: builds dozens of wildcard and regexp matchers, ~150s
 // under Miri. Coverage: test_add_after_a_match_reaches_the_next_match and
 // test_freeze_reuses_matchers_an_add_left_alone exercise the same caches.

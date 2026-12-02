@@ -9,17 +9,15 @@ use std::sync::Arc;
 
 /// A [`Quamina`] that threads can match against while another updates it.
 ///
-/// Matches read the last published snapshot of the patterns without taking
-/// the updaters' lock, so they never wait on an update. (A custom flattener
-/// and lazy DFA caches still take locks of their own, as they do in a
-/// `Quamina`.) [`update`](Self::update) changes the patterns through a
-/// `&mut Quamina`, one update at a time, then publishes a new snapshot. A
-/// match that overlaps an update sees the patterns from either before it or
-/// after it.
+/// Matches read the last published snapshot of the patterns. They do not take
+/// the lock that updates hold, so they do not wait for an update. (A custom
+/// flattener and lazy DFA caches have their own locks, as in `Quamina`.)
+/// [`update`](Self::update) changes the patterns through a `&mut Quamina`, one
+/// update at a time, and then publishes a new snapshot. A match that runs
+/// during an update sees the patterns from before or after that update.
 ///
-/// Compared with a `RwLock<Quamina>`, matches don't stop while patterns change,
-/// and the work of freezing new patterns for matching falls on the updater
-/// rather than on whichever match comes next.
+/// Compared with a `RwLock<Quamina>`, matches continue while patterns change,
+/// and the update, not the next match, freezes the new patterns.
 ///
 /// ```
 /// use quamina::{Quamina, SharedQuamina};
@@ -45,8 +43,8 @@ pub struct SharedQuamina<X: Clone + Eq + Hash + Send + Sync = String> {
     writer: Mutex<Quamina<X>>,
 }
 
-/// Everything a match reads, published as one unit so that a match never
-/// pairs one update's automaton with another's deleted patterns.
+/// All that a match reads, published together. Thus a match never uses the
+/// automaton of one update with the deleted patterns of a different update.
 struct Snapshot<X: Clone + Eq + Hash> {
     root: Arc<FrozenFieldMatcher<X>>,
     matching: MatchContext<X>,
@@ -85,15 +83,15 @@ impl<X: Clone + Eq + Hash + Send + Sync> SharedQuamina<X> {
 
     /// Run `f` on the patterns, then publish them to later matches.
     ///
-    /// Each update freezes what `f` changed, so a batch of changes made in one
-    /// update costs less than the same changes made one update each.
+    /// Each update freezes the changes that `f` made. Thus one update with many
+    /// changes costs less than many updates with one change each.
     ///
-    /// An update is not a transaction. Whatever `f` changed is published when
-    /// it returns, whatever it returns: a batch that stops at an `Err` part way
-    /// through still publishes the changes made before it. If `f` panics, its
-    /// changes so far are published by the next update.
+    /// An update is not a transaction. When `f` returns, its changes are
+    /// published, whatever it returns: if a batch stops at an `Err`, the
+    /// changes before the error are published. If `f` panics, the next update
+    /// publishes its changes.
     ///
-    /// Calling `update` again from inside `f` deadlocks. To replace a
+    /// Calling `update` from inside `f` causes a deadlock. To replace a
     /// pattern, see [`Quamina::delete_patterns`].
     ///
     /// ```
@@ -190,7 +188,7 @@ mod tests {
 
     #[test]
     fn maybe_rebuild_counts_shared_matches() {
-        // Odd ids are deleted. Small ids keep this quick under Miri.
+        // Delete the odd ids. Small `u32` ids keep this test fast under Miri.
         let shared = SharedQuamina::new(Quamina::<u32>::new());
         shared
             .update(|q| {
@@ -225,7 +223,7 @@ mod tests {
         let old = shared.snapshot.load_full();
         shared.update(Quamina::rebuild);
 
-        // A match still running on the old snapshot finishes after the rebuild.
+        // This match uses the old snapshot and ends after the rebuild.
         old.matching
             .matches_for_event(|| &old.root, br#"{"a": "x"}"#)
             .unwrap();
@@ -270,7 +268,7 @@ mod tests {
                     }
                 });
             }
-            // Miri interprets every step, and the readers spin all the while.
+            // Miri is slow, and the readers spin during each round.
             let rounds = if cfg!(miri) { 3 } else { 200 };
             for i in 0..rounds {
                 shared

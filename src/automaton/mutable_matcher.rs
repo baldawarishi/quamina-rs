@@ -163,7 +163,8 @@ pub struct MutableFieldMatcher<X: Clone + Eq + std::hash::Hash> {
     pub exists_true: RefCell<FxHashMap<String, Rc<Self>>>,
     /// exists:false patterns - map from field path to next field matcher
     pub exists_false: RefCell<FxHashMap<String, Rc<Self>>>,
-    /// This matcher's last frozen form; every mutating method clears it.
+    /// The last frozen form of this matcher. Each method that changes the
+    /// matcher clears it.
     pub(crate) frozen: FrozenCache<FrozenFieldMatcher<X>>,
 }
 
@@ -290,7 +291,8 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     /// Reused scratch for the epsilon-closure pass run on each pattern add, so its
     /// buffers are grown once and reused rather than reallocated per add.
     pub(crate) closure_scratch: RefCell<ClosureScratch>,
-    /// This matcher's last frozen form; every mutating method clears it.
+    /// The last frozen form of this matcher. Each method that changes the
+    /// matcher clears it.
     pub(crate) frozen: FrozenCache<FrozenValueMatcher<X>>,
 }
 

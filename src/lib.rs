@@ -777,9 +777,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
             return Err(e);
         }
 
-        // Automaton accepted — now commit to bookkeeping state. Both are
-        // copied first if a SharedQuamina snapshot still shares them, so
-        // they are only touched when something changes.
+        // The automaton accepted the pattern. Change these only if necessary:
+        // if a SharedQuamina snapshot shares one, a change copies it.
         let matching = &mut self.matching;
         if fields
             .keys()
@@ -1232,14 +1231,13 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 struct MatchContext<X> {
     /// Segments tree for fast field skipping during event parsing
     segments_tree: Arc<SegmentsTree>,
-    /// Ids whose definitions are gone but whose states the automaton still
-    /// holds, so their matches have to be filtered out of results until a
-    /// rebuild reclaims them. Adding an id again lifts the filter.
+    /// Deleted ids that still have states in the automaton. Matching removes
+    /// them from results until a rebuild. Adding an id again removes it here.
     deleted_patterns: Arc<FxHashSet<X>>,
     /// Custom flattener for non-JSON formats (if provided)
     custom_flattener: Option<Arc<Mutex<Box<dyn flattener::Flattener>>>>,
-    /// Statistics for auto-rebuild decisions. Rebuilds and clears start a
-    /// new one, so matches still running on an older snapshot don't count.
+    /// Statistics for auto-rebuild decisions. A rebuild or clear makes new
+    /// statistics, so matches on an older snapshot do not change them.
     pruner_stats: Arc<PrunerStats>,
 }
 
@@ -1264,21 +1262,19 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
         }
     }
 
-    /// Match `event` against the automaton this context belongs with, which
-    /// `root` returns. It is only called once `event` has flattened, so a bad
-    /// event never waits for a freeze.
+    /// Match `event` against the automaton that `root` returns. `root` is
+    /// called only after `event` flattens, so a bad event does not wait for a
+    /// freeze.
     fn matches_for_event<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
         root: impl FnOnce() -> R,
         event: &[u8],
     ) -> Result<Vec<X>, QuaminaError> {
-        // Check if we have a custom flattener
         if let Some(ref custom_flattener_mutex) = self.custom_flattener {
-            // Use custom flattener path
             return self.matches_for_event_custom_flattener(root, event, custom_flattener_mutex);
         }
 
-        // Default path: use thread-local flattener + NFA buffers (no Mutex overhead)
+        // Thread-local flattener and buffers: no lock.
         TL_FLATTENER.with(|flattener_cell| {
             TL_NFA_BUFS.with(|bufs_cell| {
                 let mut flattener = flattener_cell.borrow_mut();
@@ -1290,19 +1286,17 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
         })
     }
 
-    /// Match using a custom flattener (slower path with owned data)
+    /// Match with a custom flattener. Slower: it locks, and its fields are owned.
     fn matches_for_event_custom_flattener<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
         root: impl FnOnce() -> R,
         event: &[u8],
         custom_flattener_mutex: &Mutex<Box<dyn flattener::Flattener>>,
     ) -> Result<Vec<X>, QuaminaError> {
-        // Get owned fields from custom flattener (still needs Mutex — user-provided)
         let mut custom_flattener = custom_flattener_mutex.lock();
         let owned_fields = custom_flattener.flatten(event, &*self.segments_tree)?;
-        drop(custom_flattener); // Release lock early
+        drop(custom_flattener);
 
-        // Convert OwnedField to flatten_json::Field with owned data
         let mut streaming_fields: Vec<flatten_json::Field<'static>> = owned_fields
             .into_iter()
             .map(|f| flatten_json::Field {
@@ -1313,22 +1307,20 @@ impl<X: Clone + Eq + Hash + Send + Sync> MatchContext<X> {
             })
             .collect();
 
-        // Get matches from automaton using thread-local NFA buffers
         TL_NFA_BUFS.with(|bufs_cell| {
             let mut bufs = bufs_cell.borrow_mut();
             self.match_fields(root, &mut streaming_fields, &mut bufs)
         })
     }
 
-    /// Run a flattened event's fields through the automaton, sorted by path,
-    /// and drop the IDs of deleted patterns.
+    /// Sort the fields of a flattened event by path, match them, and remove the
+    /// ids of deleted patterns.
     ///
-    /// Like Go's `matchesForFields`, a panic here becomes an error. That covers
-    /// the `Clone`, `Hash` and `Eq` of `X`, which freezing, matching and the
-    /// deleted-ID filter all call. Flattening stays outside, as in Go, so a custom
-    /// flattener's panic is its caller's. `bufs` is cleared at the start of
-    /// every match, so a panic leaves nothing in it for the next one, and the
-    /// lazy DFA caches matching fills are emptied in case one was mid-update.
+    /// As in Go's `matchesForFields`, a panic here becomes an error. This
+    /// includes panics in `Clone`, `Hash` and `Eq` of `X`. Flattening is
+    /// outside, as in Go, so a panic in a custom flattener goes to the caller.
+    /// After a panic, this empties the lazy DFA caches, because a panic can
+    /// stop one mid-update. `bufs` needs no reset: each match clears it first.
     fn match_fields<R: Deref<Target = Arc<FrozenFieldMatcher<X>>>>(
         &self,
         root: impl FnOnce() -> R,

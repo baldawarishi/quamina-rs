@@ -252,7 +252,7 @@ impl SegmentsTree {
         }
     }
 
-    /// Whether `path` was added already, so adding it again changes nothing.
+    /// Whether `path` was added. If so, adding it again changes nothing.
     #[must_use]
     pub fn contains(&self, path: &str) -> bool {
         let (parents, field) = path

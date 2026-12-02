@@ -245,7 +245,6 @@ impl<X: Clone + Eq + Hash> FrozenFieldMatcher<X> {
         let value = field.value_bytes();
         let array_trail = field.array_trail_slice();
 
-        // Check exists:true transition
         if let Some(exists_trans) = state.exists_true.get(path) {
             for m in &exists_trans.matches {
                 matches.add(m.clone());
@@ -258,10 +257,8 @@ impl<X: Clone + Eq + Hash> FrozenFieldMatcher<X> {
             Self::check_exists_false_direct(state, fields, index, matches, bufs);
         }
 
-        // Check exists:false
         Self::check_exists_false_direct(state, fields, index, matches, bufs);
 
-        // Try value transitions
         let next_states = state.transition_on(path, value, field.is_number, bufs);
 
         for next_state in next_states.iter() {
@@ -531,15 +528,14 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
     }
 }
 
-/// A mutable matcher's last frozen form, so a freeze only redoes the matchers
-/// that changed since the one before. Tagged with the build mode it was frozen
-/// under, which shapes value matchers.
+/// The last frozen form of a mutable matcher, and the build mode of that
+/// freeze. A freeze uses it again if the matcher did not change.
 ///
-/// A frozen matcher holds its children's frozen forms, so a cache is only
-/// valid while nothing below it has changed either. Two things keep it so:
-/// every method that changes a matcher clears that matcher's cache first, and
-/// an add reaches a matcher only by walking down from the root through each of
-/// its ancestors, changing, and so clearing, every one of them on the way.
+/// A frozen matcher contains the frozen forms of its children. Thus a cache is
+/// correct only if no matcher below it changed. Two rules keep this true:
+/// - Each method that changes a matcher clears the cache of that matcher.
+/// - An add gets to a matcher only from the root, through all its ancestors,
+///   and it changes (and thus clears) each of them.
 pub struct FrozenCache<T>(RefCell<Option<(MatcherBuildMode, Arc<T>)>>);
 
 impl<T> Default for FrozenCache<T> {
@@ -589,8 +585,8 @@ impl<X: Clone + Eq + Hash> BuildState<X> {
 /// This matcher is `Send + Sync`, allowing concurrent access from multiple threads.
 /// Pattern addition is serialized via a mutex. Matching is lock-free in steady state
 /// but lazily freezes the mutable structures on the first match after pattern additions,
-/// so a batch of adds pays for one freeze. A freeze rebuilds only the matchers
-/// changed since the last one and reuses the rest.
+/// so a batch of adds causes one freeze. A freeze does again only the matchers
+/// that changed since the last freeze.
 ///
 /// See `tests::test_thread_safe_core_matcher_basic` for usage example.
 pub struct ThreadSafeCoreMatcher<X: Clone + Eq + Hash + Send + Sync> {
@@ -645,8 +641,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
     /// Set the build mode. The next freeze — triggered by the following match —
     /// rebuilds the frozen snapshot under the new mode.
     pub fn set_build_mode(&self, mode: MatcherBuildMode) {
-        // Under the build lock, so a freeze in progress can't clear the flag
-        // after freezing under the old mode.
+        // Hold the build lock. Without it, a freeze that runs now can clear the
+        // flag after it froze in the old mode.
         let _build_state = self.build_lock.lock();
         self.build_mode.store(mode as u8, Ordering::Release);
         self.needs_freeze.store(true, Ordering::Release);
@@ -763,19 +759,14 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         }
     }
 
-    /// The frozen matcher for every pattern added so far, freezing first if
-    /// any were added since the last freeze.
+    /// The frozen matcher for all patterns added until now. Freezes first if
+    /// necessary.
     pub(crate) fn frozen_root(&self) -> arc_swap::Guard<Arc<FrozenFieldMatcher<X>>> {
         self.ensure_frozen();
         self.root.load()
     }
 
-    /// Ensure the frozen snapshot is up-to-date.
-    ///
-    /// If patterns have been added since the last freeze, acquires the build lock
-    /// and freezes the mutable structures into a new frozen snapshot. This defers
-    /// the freeze to the first match after a batch of adds, so each matcher the
-    /// batch changed is frozen once rather than once per add.
+    /// Freeze if patterns were added since the last freeze.
     fn ensure_frozen(&self) {
         if self.needs_freeze.load(Ordering::Acquire) {
             let build_state = self.build_lock.lock();
@@ -929,8 +920,8 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         }
     }
 
-    /// Freeze `mutable` under `mode`, reusing the frozen form of every matcher
-    /// that hasn't changed since it was last frozen under that mode.
+    /// Freeze `mutable` in `mode`. Use the cached frozen form of each matcher
+    /// that did not change since it was frozen in that mode.
     fn freeze_field_matcher(
         &self,
         mutable: &MutableFieldMatcher<X>,
@@ -960,8 +951,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         frozen
     }
 
-    /// Freeze `mutable` under `mode`, or reuse its frozen form if it hasn't
-    /// changed since. See [`Self::freeze_field_matcher`].
+    /// Freeze `mutable` in `mode`, as [`Self::freeze_field_matcher`] does.
     fn freeze_value_matcher(
         &self,
         mutable: &MutableValueMatcher<X>,
