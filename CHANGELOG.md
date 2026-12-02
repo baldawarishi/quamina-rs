@@ -41,6 +41,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 ### Breaking
 - `QuaminaError` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm
 - `regexp::QuantifiedAtom::subtree` is an `Option<RegexpSubtree>` (was `Option<RegexpRoot>`); it derefs to the root and drops it without recursion
+- `Quamina::pruner_stats` is not a `const fn`
 
 ## [0.7.0] — 2026-08-03
 
