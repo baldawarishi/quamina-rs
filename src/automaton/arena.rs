@@ -562,6 +562,8 @@ impl StateArena {
     #[inline(always)]
     #[allow(unsafe_code)]
     unsafe fn meta_unchecked(&self, id: StateId) -> StateMeta {
+        debug_assert_eq!(self.meta.len(), self.states.len());
+        debug_assert!(id.index() < self.meta.len());
         // SAFETY: the caller makes sure that `id` is a state of this arena, and
         // `meta` has one entry for each state.
         unsafe { *self.meta.get_unchecked(id.index()) }
