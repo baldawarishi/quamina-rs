@@ -127,7 +127,7 @@ fn buffer_offset_u32(offset: usize, what: &'static str) -> u32 {
 
 /// A state in the arena-based finite automaton.
 ///
-/// The fields that NFA traversal reads on each step are in [`StateMeta`], not
+/// The fields that NFA traversal reads on each step are in `StateMeta`, not
 /// here.
 #[derive(Clone, Default)]
 pub struct FaState {
@@ -199,7 +199,7 @@ pub struct SmallTable {
     /// SmallVec<[_; 2]> covers the common case of 0-2 epsilon transitions.
     pub epsilons: SmallVec<[StateId; 2]>,
     /// Exit bytes traversal may memchr to from this self-looping state. While
-    /// the automaton is being built this may be [`AccelInfo::CANDIDATE`],
+    /// the automaton is being built this may be `AccelInfo::CANDIDATE`,
     /// which computing the epsilon closures settles.
     pub accel: Option<AccelInfo>,
 }

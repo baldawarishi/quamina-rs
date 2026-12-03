@@ -22,6 +22,8 @@ jobs:
         run: cargo fmt --check
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Build docs
+        run: cargo doc --no-deps
       - name: Check benchmarks compile
         run: cargo bench --no-run
 

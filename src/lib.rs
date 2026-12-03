@@ -172,7 +172,7 @@ pub enum QuaminaError {
     /// Adding a pattern or matching an event panicked, for instance in the
     /// `Clone`, `Hash` or `Eq` of a pattern ID. As in Go Quamina, the panic is
     /// caught and returned as this error rather than unwinding into the caller.
-    /// A custom [`Flattener`](flattener::Flattener) runs outside that guard,
+    /// A custom [`Flattener`] runs outside that guard,
     /// so its panics still unwind. A build with `panic = "abort"` aborts
     /// instead.
     Panicked(String),
