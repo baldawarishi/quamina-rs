@@ -292,17 +292,27 @@ mod tests {
         });
     }
 
+    /// As `update` documents: the changes of a panicking update are not
+    /// published, and the next update publishes them.
     #[test]
-    fn an_update_after_a_panicking_update_still_works() {
+    fn the_next_update_publishes_the_changes_of_a_panicking_update() {
         let shared = SharedQuamina::new(Quamina::<String>::new());
+        let event = br#"{"a": "x"}"#;
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            shared.update(|_| panic!("panic in update"));
+            shared.update(|q| {
+                q.add_pattern("before".into(), r#"{"a": ["x"]}"#).unwrap();
+                panic!("panic in update");
+            });
         }));
         assert!(panicked.is_err());
+        assert_eq!(shared.matches_for_event(event).unwrap(), [] as [String; 0]);
 
         shared
-            .update(|q| q.add_pattern("p".into(), r#"{"a": ["x"]}"#))
+            .update(|q| q.add_pattern("after".into(), r#"{"a": ["x"]}"#))
             .unwrap();
-        assert_eq!(shared.matches_for_event(br#"{"a": "x"}"#).unwrap(), ["p"]);
+        assert_eq!(
+            sorted(shared.matches_for_event(event).unwrap()),
+            ["after", "before"]
+        );
     }
 }

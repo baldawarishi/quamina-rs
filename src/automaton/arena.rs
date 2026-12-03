@@ -575,7 +575,7 @@ impl StateArena {
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn closure_of(&self, id: StateId) -> &[StateId] {
+    fn closure_of(&self, id: StateId) -> &[StateId] {
         // SAFETY: `id` is a state of this arena. A nonzero `closure_len` marks
         // a valid range of `closure_data`.
         unsafe {
@@ -612,7 +612,7 @@ impl StateArena {
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn ft_ptrs_of(&self, id: StateId) -> &[usize] {
+    fn ft_ptrs_of(&self, id: StateId) -> &[usize] {
         // SAFETY: `id` is a state of this arena. A nonzero `ft_len` marks a
         // valid range of `ft_ptrs`, set by `flatten_tables`.
         unsafe {
@@ -633,7 +633,7 @@ impl StateArena {
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn dstep(&self, id: StateId, byte: u8) -> StateId {
+    fn dstep(&self, id: StateId, byte: u8) -> StateId {
         if self.dfa_lookup.is_empty() {
             self.states[id.index()].table.dstep(byte)
         } else {
