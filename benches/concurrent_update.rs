@@ -9,8 +9,8 @@
 //! Run: `cargo bench --bench concurrent_update`
 //! Env: `QUAMINA_BENCH_SECS` (default 2) seconds per configuration.
 
-use parking_lot::RwLock;
 use quamina::{Quamina, SharedQuamina};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -68,10 +68,10 @@ trait Target: Sync {
 
 impl Target for RwLock<Quamina<String>> {
     fn matches(&self, event: &[u8]) -> usize {
-        self.read().matches_for_event(event).unwrap().len()
+        self.read().unwrap().matches_for_event(event).unwrap().len()
     }
     fn churn(&self, id: usize, fields: usize, rebuild: bool) {
-        churn(&mut self.write(), id, fields, rebuild);
+        churn(&mut self.write().unwrap(), id, fields, rebuild);
     }
 }
 

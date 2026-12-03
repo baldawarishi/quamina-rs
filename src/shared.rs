@@ -1,9 +1,9 @@
 //! A [`Quamina`] that threads can match against while another updates it.
 
 use crate::automaton::FrozenFieldMatcher;
+use crate::sync::Mutex;
 use crate::{MatchContext, Quamina, QuaminaError};
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -290,5 +290,19 @@ mod tests {
             }
             done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
+    }
+
+    #[test]
+    fn an_update_after_a_panicking_update_still_works() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.update(|_| panic!("panic in update"));
+        }));
+        assert!(panicked.is_err());
+
+        shared
+            .update(|q| q.add_pattern("p".into(), r#"{"a": ["x"]}"#))
+            .unwrap();
+        assert_eq!(shared.matches_for_event(br#"{"a": "x"}"#).unwrap(), ["p"]);
     }
 }

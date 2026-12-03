@@ -20,6 +20,7 @@ pub mod regexp;
 #[doc(hidden)]
 pub mod segments_tree;
 mod shared;
+mod sync;
 mod unicode_categories;
 mod unicode_category_tables;
 
@@ -36,7 +37,6 @@ pub use crate::shared::SharedQuamina;
 
 use automaton::{FrozenFieldMatcher, NfaBuffers, ThreadSafeCoreMatcher};
 use json::Matcher;
-use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use segments_tree::SegmentsTree;
 use std::cell::RefCell;
@@ -46,6 +46,7 @@ use std::ops::Deref;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use sync::Mutex;
 
 thread_local! {
     /// Thread-local JSON flattener state, avoiding per-call Mutex overhead.

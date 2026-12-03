@@ -787,7 +787,6 @@ dependencies = [
  "fast-float2",
  "flate2",
  "memchr",
- "parking_lot",
  "pprof",
  "rand",
  "regex",

@@ -1064,7 +1064,7 @@ fn test_concurrent_update_during_matching() {
 #[cfg_attr(miri, ignore)]
 fn test_live_pattern_concurrency() {
     // Eventually fair, so neither thread starves the other.
-    use parking_lot::RwLock;
+    use std::sync::RwLock;
     use std::thread;
 
     let patterns = [
@@ -1085,24 +1085,27 @@ fn test_live_pattern_concurrency() {
         let updater = s.spawn(|| {
             for i in 0..reps {
                 let target = i % patterns.len();
-                q.write().delete_patterns(&target).unwrap();
+                q.write().unwrap().delete_patterns(&target).unwrap();
                 thread::yield_now();
-                q.write().add_pattern(target, patterns[target]).unwrap();
+                q.write()
+                    .unwrap()
+                    .add_pattern(target, patterns[target])
+                    .unwrap();
                 if target == patterns.len() - 1 {
-                    q.write().rebuild();
+                    q.write().unwrap().rebuild();
                 }
             }
         });
 
         while !updater.is_finished() {
-            let q = q.read();
+            let q = q.read().unwrap();
             let matches = q.matches_for_event(br#"{"x": "tortilla"}"#).unwrap();
             assert_eq!(matches.len(), q.pattern_count(), "{matches:?}");
         }
         updater.join().unwrap();
     });
 
-    let q = q.into_inner();
+    let q = q.into_inner().unwrap();
     let mut matches = q.matches_for_event(br#"{"x": "tortilla"}"#).unwrap();
     matches.sort_unstable();
     assert_eq!(matches, [0, 1, 2, 3]);

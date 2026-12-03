@@ -12,7 +12,6 @@ exclude = ["testdata/", "docs/", "examples/", "benches/", "fuzz/", "playground/"
 
 [dependencies]
 arc-swap = "1.7"
-parking_lot = "0.12"
 smallvec = "1.13"
 rustc-hash = "2.1"
 memchr = "2.7"
