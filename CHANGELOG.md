@@ -10,6 +10,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Changed
 - NFA traversal reads the per-state data that it needs on each byte from a dense array; on the `pathological_epsilon` workload, matching runs about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
+- quamina does not depend on `parking_lot`; its locks use `std::sync::Mutex`, so six fewer crates build with it
 
 ### Fixed
 - In `BuiltForSpeed` mode, a DFA state with more than 255 matching patterns, like after `aaa…` with patterns `a*`, `aa*`, `aaa*`, …, does not cause `matches_for_event` to fail with `QuaminaError::Panicked`
