@@ -2324,6 +2324,7 @@ fn test_pattern_depth_limit_counts_nesting_not_siblings() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // 217 s under Miri; see the Miri-friendly variant.
 fn test_deeply_nested_pattern_json_is_rejected() {
     // Parsing recurses per container, so these would overflow the stack if
     // the parser only checked depth after building the whole value.
@@ -2331,6 +2332,23 @@ fn test_deeply_nested_pattern_json_is_rejected() {
     let arrays = format!(r#"{{"a": {}1{}}}"#, "[".repeat(n), "]".repeat(n));
     let objects = format!("{}[1]{}", r#"{"a": "#.repeat(n), "}".repeat(n));
     let mut q = Quamina::new();
+    for pattern in [arrays, objects] {
+        let err = q.add_pattern("deep", &pattern).unwrap_err();
+        assert!(matches!(err, QuaminaError::PatternTooComplex(_)), "{err}");
+    }
+}
+
+/// Miri-friendly variant of test_deeply_nested_pattern_json_is_rejected, with
+/// a depth limit of 4 and 64 levels of nesting.
+#[test]
+fn test_deeply_nested_pattern_json_is_rejected_miri_friendly() {
+    let n = 64;
+    let arrays = format!(r#"{{"a": {}1{}}}"#, "[".repeat(n), "]".repeat(n));
+    let objects = format!("{}[1]{}", r#"{"a": "#.repeat(n), "}".repeat(n));
+    let mut q = QuaminaBuilder::<&str>::new()
+        .with_max_pattern_depth(4)
+        .build()
+        .unwrap();
     for pattern in [arrays, objects] {
         let err = q.add_pattern("deep", &pattern).unwrap_err();
         assert!(matches!(err, QuaminaError::PatternTooComplex(_)), "{err}");
@@ -3349,6 +3367,9 @@ fn test_dfa_state_with_more_than_255_field_transitions() {
     }
     let event = format!(r#"{{"x": "{}"}}"#, "a".repeat(n));
     assert_eq!(q.matches_for_event(event.as_bytes()).unwrap().len(), n);
+    // A DFA stores no epsilon closures. A fallback to the lazy DFA or the NFA
+    // would keep the NFA closures, and the test would not reach the DFA state.
+    assert_eq!(q.matcher_stats().fanouts, 0, "expected an eager DFA");
 }
 
 /// The build mode is a performance knob only: `BuiltForComfort` (NFA) and
