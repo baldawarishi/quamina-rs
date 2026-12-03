@@ -658,14 +658,16 @@ impl StateArena {
     /// Panics if `closure_data` is longer than `u32::MAX`.
     pub fn alloc_with_table(&mut self, table: SmallTable) -> StateId {
         let id = StateId::from_index(self.states.len());
-        self.states.push(FaState::with_table(table));
         // For a state that has no computed closure, `truncate_states` and
         // `precompute_epsilon_closures` read `closure_start` as the end of the
-        // computed closures.
-        self.meta.push(StateMeta {
+        // computed closures. Make the entry before the pushes, so that a panic
+        // here cannot leave `states` and `meta` at different lengths.
+        let meta = StateMeta {
             closure_start: buffer_offset_u32(self.closure_data.len(), "closure_data length"),
             ..StateMeta::default()
-        });
+        };
+        self.states.push(FaState::with_table(table));
+        self.meta.push(meta);
         id
     }
 

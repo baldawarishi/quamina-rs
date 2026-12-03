@@ -2,12 +2,11 @@
 
 use std::sync::{MutexGuard, PoisonError};
 
-/// A [`std::sync::Mutex`] that ignores poisoning.
+/// A [`std::sync::Mutex`] that ignores poisoning, as `parking_lot::Mutex` does.
 ///
-/// Each lock in this crate guards data that stays usable after a panic: a
-/// caught match panic resets the lazy DFA caches, and a rebuild removes a
-/// pattern that a panic stopped part way. A poisoned lock would make every
-/// later match or update fail instead.
+/// After a panic while the lock is held, a later `lock` gives the data as the
+/// panic left it. The wrapper repairs nothing: a caller that needs repair does
+/// it. For example, a caught match panic resets the lazy DFA caches.
 pub struct Mutex<T: ?Sized>(std::sync::Mutex<T>);
 
 impl<T> Mutex<T> {

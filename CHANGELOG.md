@@ -10,6 +10,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Changed
 - NFA traversal reads the per-state data that it needs on each byte from a dense array; on the `pathological_epsilon` workload, matching runs about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
+- `Quamina::arena_stats().max_closure_len` is a `u32` (was `u16`), because a closure can have more than 65,535 states; code that stores it in a `u16` must convert it
 - quamina does not depend on `parking_lot`; its locks use `std::sync::Mutex`, so six fewer crates build with it
 
 ### Fixed
