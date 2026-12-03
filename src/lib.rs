@@ -3,8 +3,11 @@
 #![deny(missing_docs)]
 #![cfg_attr(miri, allow(warnings))]
 
-// Internal modules exposed as `pub` only for benchmarks (benches/matching.rs).
-// Not part of the public API — use `Quamina` instead.
+// The `#[doc(hidden)]` modules below are `pub` only so that the crate's own
+// benchmarks, examples and integration tests can use them. They are not part of
+// the public API: they can change in any release, and some of their safe
+// functions trust their arguments, so misuse can cause undefined behavior. Use
+// `Quamina` instead.
 #[doc(hidden)]
 pub mod automaton;
 mod case_folding;

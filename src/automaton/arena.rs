@@ -1,5 +1,9 @@
 //! Arena-based state allocation for cyclic NFA structures.
 //!
+//! Internal to the crate; see the note on the hidden modules in `lib.rs`.
+//! Traversal reads without bounds checks and trusts that each `StateId` in a
+//! table is a state of the same arena.
+//!
 //! This module provides an index-based state arena that allows true cyclic
 //! references in NFA structures. This is necessary for efficient implementation
 //! of `*` and `+` regexp quantifiers.
