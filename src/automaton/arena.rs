@@ -1,5 +1,9 @@
 //! Arena-based state allocation for cyclic NFA structures.
 //!
+//! Internal to the crate; see the note on the hidden modules in `lib.rs`.
+//! Traversal reads without bounds checks and trusts that each `StateId` in a
+//! table is a state of the same arena.
+//!
 //! This module provides an index-based state arena that allows true cyclic
 //! references in NFA structures. This is necessary for efficient implementation
 //! of `*` and `+` regexp quantifiers.
@@ -122,6 +126,9 @@ fn buffer_offset_u32(offset: usize, what: &'static str) -> u32 {
 }
 
 /// A state in the arena-based finite automaton.
+///
+/// The fields that NFA traversal reads on each step are in `StateMeta`, not
+/// here.
 #[derive(Clone, Default)]
 pub struct FaState {
     /// The transition table for this state
@@ -129,17 +136,28 @@ pub struct FaState {
     /// Field matchers to transition to when this state is reached at end of value.
     /// SmallVec<[_; 1]> avoids heap allocation for the common case (0 or 1 transitions).
     pub field_transitions: SmallVec<[Arc<FieldMatcher>; 1]>,
-    /// Offset into `StateArena::closure_data` where this state's closure begins.
-    pub closure_start: u32,
-    /// Number of states in this state's stored epsilon closure. Zero means the
-    /// closure is just this state — or, until `StateArena::closures_computed`
-    /// reaches it, that the closure has not been computed yet.
-    pub closure_len: u16,
-    /// Start index into `StateArena::ft_ptrs` for this state's field transition pointers.
-    /// Populated by `flatten_tables()`.
-    pub ft_start: u32,
-    /// Number of field transition pointers for this state.
-    pub ft_len: u8,
+}
+
+/// The windows of one state into `StateArena::closure_data` and
+/// `StateArena::ft_ptrs`.
+///
+/// NFA traversal reads these fields for each state in a closure, on each
+/// input byte. The arena keeps them in a dense array apart from [`FaState`],
+/// so that one cache line holds the fields of four states.
+///
+/// The lengths are `u32`, not narrower. A DFA state can collect the field
+/// transitions of hundreds of NFA states, and a closure can have more than
+/// 65,535 states.
+#[derive(Clone, Copy, Default)]
+struct StateMeta {
+    closure_start: u32,
+    /// Zero means that the closure is only this state. Until
+    /// `StateArena::closures_computed` includes the state, zero can also mean
+    /// that the closure is not computed.
+    closure_len: u32,
+    ft_start: u32,
+    /// Zero until `StateArena::flatten_tables` runs.
+    ft_len: u32,
 }
 
 impl std::fmt::Debug for FaState {
@@ -162,10 +180,6 @@ impl FaState {
         Self {
             table,
             field_transitions: SmallVec::new(),
-            closure_start: 0,
-            closure_len: 0,
-            ft_start: 0,
-            ft_len: 0,
         }
     }
 }
@@ -185,7 +199,7 @@ pub struct SmallTable {
     /// SmallVec<[_; 2]> covers the common case of 0-2 epsilon transitions.
     pub epsilons: SmallVec<[StateId; 2]>,
     /// Exit bytes traversal may memchr to from this self-looping state. While
-    /// the automaton is being built this may be [`AccelInfo::CANDIDATE`],
+    /// the automaton is being built this may be `AccelInfo::CANDIDATE`,
     /// which computing the epsilon closures settles.
     pub accel: Option<AccelInfo>,
 }
@@ -312,12 +326,13 @@ pub struct Stats {
     pub states_with_field_transitions: u32,
     /// Total entries in the flattened closure_data buffer.
     pub closure_data_len: u32,
-    /// States with a stored closure; None for state that is its own closure stores.
+    /// States with a stored closure. A state whose closure is only itself
+    /// stores none.
     pub states_with_closures: u32,
-    /// Sum of all stored `closure_len` values if `states_with_closures` is set.
+    /// The sum of the lengths of the stored closures.
     pub total_closure_entries: u32,
-    /// Max stored `closure_len` of any single state.
-    pub max_closure_len: u16,
+    /// The length of the longest stored closure.
+    pub max_closure_len: u32,
     /// Total entries in the flattened ft_ptrs buffer.
     pub ft_ptrs_len: u32,
     /// Number of states with 256-entry DFA lookup tables (0 if not frozen).
@@ -390,15 +405,17 @@ impl Stats {
 #[derive(Clone, Default)]
 pub struct StateArena {
     states: Vec<FaState>,
-    /// Shared buffer for every stored epsilon closure; states index into it via
-    /// `closure_start`/`closure_len`.
+    /// One entry for each state, at the same index. Only `alloc*` and
+    /// `truncate_states` change the number of states, and they keep the two
+    /// vectors the same length.
+    meta: Vec<StateMeta>,
+    /// The stored epsilon closures of all states, one after the other.
     closure_data: Vec<StateId>,
-    /// Number of states (from index 0) whose closures are already computed, so a
-    /// rebuild can skip them and `closure_of` can tell a real self-closure from
-    /// an uncomputed one.
+    /// The number of states, from index 0, that have a computed closure. A
+    /// rebuild skips these states.
     closures_computed: usize,
-    /// All field transition raw pointers (as `usize`) concatenated. Each state
-    /// indexes into this via `ft_start`/`ft_len`. Populated by `flatten_tables()`.
+    /// The field transitions of all states, one after the other, as
+    /// `Arc::as_ptr` values. Populated by `flatten_tables()`.
     ft_ptrs: Vec<usize>,
     /// 256-entry lookup table per state for O(1) byte transitions.
     /// Layout: `dfa_lookup[state_index * 256 + byte] = next_state_id`.
@@ -461,6 +478,7 @@ impl StateArena {
     pub const fn new() -> Self {
         Self {
             states: Vec::new(),
+            meta: Vec::new(),
             closure_data: Vec::new(),
             closures_computed: 0,
             ft_ptrs: Vec::new(),
@@ -472,7 +490,8 @@ impl StateArena {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             states: Vec::with_capacity(capacity),
-            // Grown on demand by precompute; most states store no closure.
+            meta: Vec::with_capacity(capacity),
+            // Most states store no closure, so this grows only when necessary.
             closure_data: Vec::new(),
             closures_computed: 0,
             ft_ptrs: Vec::new(),
@@ -480,10 +499,11 @@ impl StateArena {
         }
     }
 
-    /// Estimate the byte size of this arena (state vector capacity * per-state size).
+    /// The bytes of the flat buffers, from their capacities.
     #[must_use]
     pub const fn estimated_byte_size(&self) -> usize {
         self.states.capacity() * std::mem::size_of::<FaState>()
+            + self.meta.capacity() * std::mem::size_of::<StateMeta>()
             + self.closure_data.capacity() * std::mem::size_of::<StateId>()
             + self.ft_ptrs.capacity() * std::mem::size_of::<usize>()
             + self.dfa_lookup.capacity() * std::mem::size_of::<StateId>()
@@ -501,8 +521,8 @@ impl StateArena {
     pub fn accumulate_matcher_stats(&self, stats: &mut crate::MatcherStats) {
         stats.states += self.states.len();
         stats.bytes += self.byte_size();
-        for state in &self.states {
-            let fanout = state.closure_len as usize;
+        for meta in &self.meta {
+            let fanout = meta.closure_len as usize;
             stats.fanouts += fanout;
             stats.max_fanout = stats.max_fanout.max(fanout);
         }
@@ -539,95 +559,89 @@ impl StateArena {
         bytes
     }
 
-    /// Get a state reference without bounds checking.
+    /// The [`StateMeta`] of `id`, without a bounds check.
     ///
     /// # Safety
-    /// `id` must be a valid state ID returned by `alloc()` on this arena.
+    /// `id` must be a state of this arena.
     #[inline(always)]
     #[allow(unsafe_code)]
-    unsafe fn state_unchecked(&self, id: StateId) -> &FaState {
-        // SAFETY: caller guarantees `id` is a valid index from `alloc()` on this arena
-        unsafe { self.states.get_unchecked(id.index()) }
+    unsafe fn meta_unchecked(&self, id: StateId) -> StateMeta {
+        debug_assert_eq!(self.meta.len(), self.states.len());
+        debug_assert!(id.index() < self.meta.len());
+        // SAFETY: the caller makes sure that `id` is a state of this arena, and
+        // `meta` has one entry for each state.
+        unsafe { *self.meta.get_unchecked(id.index()) }
     }
 
-    /// The states in `id`'s epsilon closure. An empty slice means the closure is
-    /// just `id` itself. Only meaningful once `id` has been closed by
-    /// [`Self::precompute_epsilon_closures`]; reading it before then is a bug.
+    /// The states in the epsilon closure of `id`. An empty slice means that the
+    /// closure is only `id`. Call [`Self::precompute_epsilon_closures`] after
+    /// the last structural change, before you call this.
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn closure_of(&self, id: StateId) -> &[StateId] {
-        // SAFETY: `id` came from `alloc()` on this arena, so `state_unchecked` is
-        // valid. A nonzero `closure_len` is a valid range within `closure_data`;
-        // len==0 returns early and never indexes it.
+    fn closure_of(&self, id: StateId) -> &[StateId] {
+        // SAFETY: `id` is a state of this arena. A nonzero `closure_len` marks
+        // a valid range of `closure_data`.
         unsafe {
-            let state = self.state_unchecked(id);
-            let len = state.closure_len as usize;
+            let meta = self.meta_unchecked(id);
+            let len = meta.closure_len as usize;
             if len == 0 {
                 return &[];
             }
-            let start = state.closure_start as usize;
+            let start = meta.closure_start as usize;
             self.closure_data.get_unchecked(start..start + len)
         }
     }
 
-    /// Append a state's closure to `out`; an empty closure means just that state.
+    /// The epsilon closure of `*id`, with `id` itself if the stored closure
+    /// is empty.
     #[inline(always)]
-    fn extend_closure_or_self(&self, id: StateId, out: &mut Vec<StateId>) {
-        let closure = self.closure_of(id);
+    fn closure_or_self<'a>(&'a self, id: &'a StateId) -> &'a [StateId] {
+        let closure = self.closure_of(*id);
         if closure.is_empty() {
-            out.push(id);
+            std::slice::from_ref(id)
         } else {
-            out.extend_from_slice(closure);
+            closure
         }
     }
 
-    /// Get field transition pointers for a state as a slice.
-    ///
-    /// Returns raw pointer values (`Arc::as_ptr` cast to `usize`) for dedup.
-    /// Only valid after `flatten_tables()` has been called.
+    /// Append the epsilon closure of `id` to `out`.
+    #[inline(always)]
+    fn extend_closure_or_self(&self, id: StateId, out: &mut Vec<StateId>) {
+        out.extend_from_slice(self.closure_or_self(&id));
+    }
+
+    /// The field transitions of `id`, as `Arc::as_ptr` values. Empty until
+    /// [`Self::flatten_tables`] runs.
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn ft_ptrs_of(&self, id: StateId) -> &[usize] {
-        // SAFETY: `id` was returned by `alloc()` on this arena, so `state_unchecked` is valid.
-        // `ft_start` and `ft_len` are set by `flatten_tables()` to valid indices within `ft_ptrs`.
+    fn ft_ptrs_of(&self, id: StateId) -> &[usize] {
+        // SAFETY: `id` is a state of this arena. A nonzero `ft_len` marks a
+        // valid range of `ft_ptrs`, set by `flatten_tables`.
         unsafe {
-            let state = self.state_unchecked(id);
-            let len = state.ft_len as usize;
+            let meta = self.meta_unchecked(id);
+            let len = meta.ft_len as usize;
             if len == 0 {
                 return &[];
             }
-            let start = state.ft_start as usize;
+            let start = meta.ft_start as usize;
             self.ft_ptrs.get_unchecked(start..start + len)
         }
     }
 
-    /// Returns the destination state reached from `id` on `byte`, using the
-    /// flattened 256-entry-per-state lookup table when available.
+    /// The state that `id` goes to on `byte`.
     ///
-    /// After `flatten_tables()` has run, this is a single indexed load —
-    /// `dfa_lookup[id * 256 + byte]` — which beats the SmallTable linear
-    /// scan by ~21% on `pathological_epsilon`. Before flattening (the
-    /// mutable build path and tests) it falls back to `SmallTable::dstep`,
-    /// which produces the same result but pays the linear-scan cost.
-    ///
-    /// Like `SmallTable::dstep`, this is allocation-free by construction:
-    /// the caller's `next_states` buffer is the only growing collection in
-    /// the traversal loop, and the closure walk reads from
-    /// `closure_data`, not from a per-step temporary. Upstream Go's
-    /// `e33139f` removed a `*stepOut` heap escape from the analogous path;
-    /// our `StateId` return type means there's no struct to escape.
+    /// After `flatten_tables()`, this is one load from `dfa_lookup`. Before,
+    /// and under Miri, it searches the state's `SmallTable`.
     #[inline(always)]
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn dstep(&self, id: StateId, byte: u8) -> StateId {
+    fn dstep(&self, id: StateId, byte: u8) -> StateId {
         if self.dfa_lookup.is_empty() {
-            // Fallback: flat buffers not populated (mutable path)
             self.states[id.index()].table.dstep(byte)
         } else {
-            // SAFETY: id.index() < states.len(), byte is 0..255,
-            // so id.index() * 256 + byte < states.len() * 256 = dfa_lookup.len()
+            // SAFETY: `dfa_lookup` has 256 entries for each state.
             unsafe {
                 *self
                     .dfa_lookup
@@ -639,30 +653,27 @@ impl StateArena {
     /// Allocate a new default state, returning its ID.
     ///
     /// # Panics
-    /// Panics if the arena's state count or `closure_data` length would
-    /// exceed `u32::MAX`. In practice unreachable: the machine would run
-    /// out of memory long before either counter saturates.
+    /// Panics if `closure_data` is longer than `u32::MAX`.
     pub fn alloc(&mut self) -> StateId {
-        let id = StateId::from_index(self.states.len());
-        // Closure computed later by precompute; a fresh state stores none.
-        let state = FaState {
-            closure_start: buffer_offset_u32(self.closure_data.len(), "closure_data length"),
-            ..Default::default()
-        };
-        self.states.push(state);
-        id
+        self.alloc_with_table(SmallTable::default())
     }
 
     /// Allocate a new state with the given table, returning its ID.
     ///
     /// # Panics
-    /// Panics if the arena's state count or `closure_data` length would
-    /// exceed `u32::MAX`. In practice unreachable; see [`Self::alloc`].
+    /// Panics if `closure_data` is longer than `u32::MAX`.
     pub fn alloc_with_table(&mut self, table: SmallTable) -> StateId {
         let id = StateId::from_index(self.states.len());
-        let mut state = FaState::with_table(table);
-        state.closure_start = buffer_offset_u32(self.closure_data.len(), "closure_data length");
-        self.states.push(state);
+        // For a state that has no computed closure, `truncate_states` and
+        // `precompute_epsilon_closures` read `closure_start` as the end of the
+        // computed closures. Make the entry before the pushes, so that a panic
+        // here cannot leave `states` and `meta` at different lengths.
+        let meta = StateMeta {
+            closure_start: buffer_offset_u32(self.closure_data.len(), "closure_data length"),
+            ..StateMeta::default()
+        };
+        self.states.push(FaState::with_table(table));
+        self.meta.push(meta);
         id
     }
 
@@ -717,10 +728,11 @@ impl StateArena {
         let closure_end = if n == 0 {
             0
         } else {
-            let last = &self.states[n - 1];
+            let last = self.meta[n - 1];
             last.closure_start as usize + last.closure_len as usize
         };
         self.states.truncate(n);
+        self.meta.truncate(n);
         self.closure_data.truncate(closure_end);
         // Some of the dropped states may have been closed, so lower the
         // computed count to cover only the states that remain.
@@ -742,7 +754,7 @@ impl StateArena {
         let mut max_epsilons = 0u16;
         let mut states_with_field_transitions = 0u32;
         let mut total_closure_entries = 0u32;
-        let mut max_closure_len = 0u16;
+        let mut max_closure_len = 0u32;
         let mut states_with_closures = 0u32;
 
         for state in &self.states {
@@ -770,11 +782,12 @@ impl StateArena {
             if !state.field_transitions.is_empty() {
                 states_with_field_transitions += 1;
             }
-
-            if state.closure_len > 0 {
+        }
+        for meta in &self.meta {
+            if meta.closure_len > 0 {
                 states_with_closures += 1;
-                total_closure_entries += u32::from(state.closure_len);
-                max_closure_len = max_closure_len.max(state.closure_len);
+                total_closure_entries += meta.closure_len;
+                max_closure_len = max_closure_len.max(meta.closure_len);
             }
         }
 
@@ -883,7 +896,7 @@ impl StateArena {
         let mut closure_data = if start_idx == 0 {
             Vec::new()
         } else {
-            let tail_start = self.states[start_idx].closure_start as usize;
+            let tail_start = self.meta[start_idx].closure_start as usize;
             let mut existing = std::mem::take(&mut self.closure_data);
             existing.truncate(tail_start);
             existing
@@ -903,8 +916,8 @@ impl StateArena {
 
             if self.states[state_idx].table.epsilons.is_empty() {
                 // No epsilons, so the closure is just this state; store nothing.
-                self.states[state_idx].closure_start = start;
-                self.states[state_idx].closure_len = 0;
+                self.meta[state_idx].closure_start = start;
+                self.meta[state_idx].closure_len = 0;
             } else {
                 // Walk the epsilon graph to collect the full closure.
                 seen.clear();
@@ -939,16 +952,15 @@ impl StateArena {
                     }
                 }
 
-                self.states[state_idx].closure_start = start;
+                self.meta[state_idx].closure_start = start;
                 if closure_buf.len() == 1 {
                     // The epsilons only cycled back here, so the closure is again
                     // just this state; store nothing.
-                    self.states[state_idx].closure_len = 0;
+                    self.meta[state_idx].closure_len = 0;
                 } else {
-                    let len = u16::try_from(closure_buf.len())
-                        .expect("epsilon closure exceeds u16::MAX states");
+                    let len = state_count_u32(closure_buf.len(), "epsilon closure");
                     closure_data.extend_from_slice(closure_buf.as_slice());
-                    self.states[state_idx].closure_len = len;
+                    self.meta[state_idx].closure_len = len;
                     if budget != 0 {
                         let size = self.estimated_byte_size()
                             + closure_data.capacity() * std::mem::size_of::<StateId>();
@@ -1014,42 +1026,31 @@ impl StateArena {
             .collect()
     }
 
-    /// Build frozen lookup structures for fast traversal.
+    /// Build the flat buffers that traversal reads: `ft_ptrs`, and
+    /// `dfa_lookup` (not under Miri).
     ///
-    /// Populates:
-    /// - `ft_ptrs`: contiguous buffer of field-transition raw pointers
-    /// - `dfa_lookup`: 256-entry-per-state table for O(1) byte transitions (skipped under Miri)
-    ///
-    /// Must be called after all table modifications are complete (i.e., at freeze time).
+    /// Call this at freeze time, after the last change to a state. A later
+    /// change to a state does not show in the flat buffers.
     pub fn flatten_tables(&mut self) {
         self.flatten_ft_ptrs();
         self.build_dfa_lookup();
     }
 
-    /// Flatten field-transition pointers into a contiguous buffer.
-    ///
-    /// Each state's `ft_start`/`ft_len` index into `self.ft_ptrs`, enabling
-    /// `ft_ptrs_of()` to return a slice without touching per-state `SmallVec`s.
+    /// Copy the field transitions of all states into `ft_ptrs`, so that
+    /// `ft_ptrs_of` does not read the `SmallVec` of each state.
     fn flatten_ft_ptrs(&mut self) {
-        let arena_len = self.states.len();
-        if arena_len == 0 {
-            return;
-        }
         let mut ft_ptrs = Vec::new();
 
-        for state in &mut self.states {
-            let ft_start = ft_ptrs.len();
-            let ft_len = state.field_transitions.len();
-            for ft in &state.field_transitions {
-                ft_ptrs.push(Arc::as_ptr(ft) as usize);
-            }
-            state.ft_start = buffer_offset_u32(ft_start, "ft_start offset");
-            // `ft_len` is u8 because we expect 0 or 1 field transitions per
-            // state in practice (the SmallVec is sized for that). Anything
-            // approaching 256 would mean something else has already gone
-            // very wrong.
-            state.ft_len =
-                u8::try_from(ft_len).expect("per-state field_transitions.len() fits in u8");
+        for (state, meta) in self.states.iter().zip(&mut self.meta) {
+            meta.ft_start = buffer_offset_u32(ft_ptrs.len(), "ft_start offset");
+            meta.ft_len =
+                buffer_offset_u32(state.field_transitions.len(), "field transition count");
+            ft_ptrs.extend(
+                state
+                    .field_transitions
+                    .iter()
+                    .map(|ft| Arc::as_ptr(ft) as usize),
+            );
         }
         self.ft_ptrs = ft_ptrs;
     }
@@ -1109,9 +1110,9 @@ impl StateArena {
             "epsilon closures must be precomputed before nfa_to_dfa"
         );
         debug_assert!(
-            self.states.iter().all(|state| {
-                state.closure_len == 0
-                    || state.closure_start as usize + state.closure_len as usize
+            self.meta.iter().all(|meta| {
+                meta.closure_len == 0
+                    || meta.closure_start as usize + meta.closure_len as usize
                         <= self.closure_data.len()
             }),
             "epsilon closure metadata must be valid before nfa_to_dfa"
@@ -1657,15 +1658,27 @@ fn try_accelerate_arena(table: &SmallTable, remaining: &[u8]) -> Option<NonZero<
     table.accel.as_ref()?.try_accelerate(remaining)
 }
 
-/// Traverse an arena-based NFA on a value.
-///
-/// This is the arena equivalent of `traverse_nfa` but uses index-based
-/// state references, allowing true cyclic structures.
-/// [`StateArena::precompute_epsilon_closures`] must have been called after the
-/// arena's last structural change.
+/// Put in `bufs.transitions` the field transitions that `val` reaches from
+/// `start`. Call [`StateArena::precompute_epsilon_closures`] after the last
+/// structural change of `arena`, before you call this.
 #[inline]
-#[allow(clippy::too_many_lines)] // hot loop kept monolithic so the inliner sees the whole stepping path
 pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: &mut NfaBuffers) {
+    // Before `flatten_tables`, read the field transitions from the states.
+    if arena.ft_ptrs.is_empty() {
+        traverse_nfa_with::<false>(arena, start, val, bufs);
+    } else {
+        traverse_nfa_with::<true>(arena, start, val, bufs);
+    }
+}
+
+/// [`traverse_arena_nfa`], where `FLAT` tells if `flatten_tables` has run.
+#[inline(always)]
+fn traverse_nfa_with<const FLAT: bool>(
+    arena: &StateArena,
+    start: StateId,
+    val: &[u8],
+    bufs: &mut NfaBuffers,
+) {
     bufs.clear();
     if start.is_none() {
         return;
@@ -1676,10 +1689,8 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
         "epsilon closures must be precomputed before NFA traversal"
     );
 
-    // Seed with the start state directly rather than its closure: the entry
-    // state only ever has byte transitions. Epsilon edges (spinner loopbacks,
-    // splices, regexp branching) first appear in states reached after at least
-    // one input byte, so the start state's closure is always just itself.
+    // The start state has no epsilon transitions, so its closure is only
+    // itself.
     bufs.current_states.push(start);
 
     let mut remaining = val;
@@ -1689,10 +1700,9 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
             break;
         }
 
-        // State acceleration: ASCII-only negated patterns like [^x]+ park the NFA
-        // in a single self-looping state. When 1-3 exit bytes are known we use
-        // memchr to jump the cursor to the next exit byte. On the terminator
-        // step `remaining` is empty and we fall through to the normal step.
+        // A pattern like [^x]+ keeps the NFA in one state that loops to
+        // itself. If that state has an accelerator, skip to the next byte
+        // that can leave the loop.
         if bufs.current_states.len() == 1 {
             let state_id = bufs.current_states[0];
             let state = &arena[state_id];
@@ -1702,9 +1712,8 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
             }
         }
 
-        // Advance the cursor before the step block below, so only `at_end`
-        // crosses its borrows. Carrying the slice tail across the block instead
-        // regresses the hot epsilon path.
+        // Advance `remaining` here, before the step. If the step keeps the
+        // slice tail instead, the epsilon benches are slower.
         let (byte, at_end) = match remaining.split_first() {
             Some((&b, rest)) => {
                 remaining = rest;
@@ -1713,8 +1722,6 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
             None => (ARENA_VALUE_TERMINATOR, true),
         };
 
-        // Destructure bufs for split borrows: iterate current_states immutably
-        // while pushing to next_states mutably.
         let NfaBuffers {
             ref mut current_states,
             ref mut next_states,
@@ -1724,64 +1731,23 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
             ref mut seen_states,
         } = *bufs;
 
-        if arena.ft_ptrs.is_empty() {
-            // Mutable/test path: read field_transitions directly
-            for &state_id in current_states.iter() {
-                let closure = arena.closure_of(state_id);
-
-                if closure.is_empty() {
-                    for ft in &arena[state_id].field_transitions {
-                        let ptr = Arc::as_ptr(ft) as usize;
-                        if seen_transitions.insert(ptr) {
-                            transitions.push(ptr);
-                        }
-                    }
-                    let next = arena.dstep(state_id, byte);
-                    if !next.is_none() {
-                        next_states.push(next);
-                    }
-                } else {
-                    for &ec_state_id in closure {
-                        for ft in &arena[ec_state_id].field_transitions {
-                            let ptr = Arc::as_ptr(ft) as usize;
-                            if seen_transitions.insert(ptr) {
-                                transitions.push(ptr);
-                            }
-                        }
-                        let next = arena.dstep(ec_state_id, byte);
-                        if !next.is_none() {
-                            next_states.push(next);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Frozen path: use precomputed flat buffers
-            for &state_id in current_states.iter() {
-                let closure = arena.closure_of(state_id);
-
-                if closure.is_empty() {
-                    for &ptr in arena.ft_ptrs_of(state_id) {
-                        if seen_transitions.insert(ptr) {
-                            transitions.push(ptr);
-                        }
-                    }
-                    let next = arena.dstep(state_id, byte);
-                    if !next.is_none() {
-                        next_states.push(next);
-                    }
-                } else {
-                    for &ec_state_id in closure {
-                        for &ptr in arena.ft_ptrs_of(ec_state_id) {
-                            if seen_transitions.insert(ptr) {
-                                transitions.push(ptr);
-                            }
-                        }
-                        let next = arena.dstep(ec_state_id, byte);
-                        if !next.is_none() {
-                            next_states.push(next);
-                        }
-                    }
+        // Test for an empty closure, not loop over `closure_or_self`: most
+        // closures are empty, and the extra loop costs 6% on the epsilon
+        // benches.
+        for &state_id in current_states.iter() {
+            let closure = arena.closure_of(state_id);
+            if closure.is_empty() {
+                step_state::<FLAT>(
+                    arena,
+                    state_id,
+                    byte,
+                    next_states,
+                    seen_transitions,
+                    transitions,
+                );
+            } else {
+                for &id in closure {
+                    step_state::<FLAT>(arena, id, byte, next_states, seen_transitions, transitions);
                 }
             }
         }
@@ -1805,7 +1771,6 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
             next_states.truncate(j);
         }
 
-        // Swap buffers — clear+swap preserves capacity on both Vecs
         current_states.clear();
         std::mem::swap(current_states, next_states);
 
@@ -1814,52 +1779,57 @@ pub fn traverse_arena_nfa(arena: &StateArena, start: StateId, val: &[u8], bufs: 
         }
     }
 
-    // Check final states for matches (split borrows to avoid take)
+    // The states after the terminator byte can also have field transitions.
     let NfaBuffers {
         ref current_states,
         ref mut transitions,
         ref mut seen_transitions,
         ..
     } = *bufs;
-    if arena.ft_ptrs.is_empty() {
-        for &state_id in current_states {
-            let closure = arena.closure_of(state_id);
-            if closure.is_empty() {
-                for ft in &arena[state_id].field_transitions {
-                    let ptr = Arc::as_ptr(ft) as usize;
-                    if seen_transitions.insert(ptr) {
-                        transitions.push(ptr);
-                    }
-                }
-            } else {
-                for &ec_state_id in closure {
-                    for ft in &arena[ec_state_id].field_transitions {
-                        let ptr = Arc::as_ptr(ft) as usize;
-                        if seen_transitions.insert(ptr) {
-                            transitions.push(ptr);
-                        }
-                    }
-                }
-            }
+    for state_id in current_states {
+        for &id in arena.closure_or_self(state_id) {
+            add_field_transitions::<FLAT>(arena, id, seen_transitions, transitions);
         }
+    }
+}
+
+/// Add the state that `id` goes to on `byte` to `next`, and the field
+/// transitions of `id` to `out`.
+#[inline(always)]
+fn step_state<const FLAT: bool>(
+    arena: &StateArena,
+    id: StateId,
+    byte: u8,
+    next: &mut Vec<StateId>,
+    seen: &mut FxHashSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    add_field_transitions::<FLAT>(arena, id, seen, out);
+    let to = arena.dstep(id, byte);
+    if !to.is_none() {
+        next.push(to);
+    }
+}
+
+/// Append the field transitions of `id` that are not in `seen` to `out`.
+/// `FLAT` tells if `arena.flatten_tables()` has run.
+#[inline(always)]
+fn add_field_transitions<const FLAT: bool>(
+    arena: &StateArena,
+    id: StateId,
+    seen: &mut FxHashSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    let mut add = |ptr| {
+        if seen.insert(ptr) {
+            out.push(ptr);
+        }
+    };
+    if FLAT {
+        arena.ft_ptrs_of(id).iter().copied().for_each(&mut add);
     } else {
-        for &state_id in current_states {
-            let closure = arena.closure_of(state_id);
-            if closure.is_empty() {
-                for &ptr in arena.ft_ptrs_of(state_id) {
-                    if seen_transitions.insert(ptr) {
-                        transitions.push(ptr);
-                    }
-                }
-            } else {
-                for &ec_state_id in closure {
-                    for &ptr in arena.ft_ptrs_of(ec_state_id) {
-                        if seen_transitions.insert(ptr) {
-                            transitions.push(ptr);
-                        }
-                    }
-                }
-            }
+        for ft in &arena[id].field_transitions {
+            add(Arc::as_ptr(ft) as usize);
         }
     }
 }
@@ -6237,6 +6207,7 @@ mod arena_stats_utility_tests {
 
         let size_with_states = arena.estimated_byte_size();
         let expected = arena.states.capacity() * std::mem::size_of::<FaState>()
+            + arena.meta.capacity() * std::mem::size_of::<StateMeta>()
             + arena.closure_data.capacity() * std::mem::size_of::<StateId>()
             + arena.ft_ptrs.capacity() * std::mem::size_of::<usize>()
             + arena.dfa_lookup.capacity() * std::mem::size_of::<StateId>();
@@ -6414,6 +6385,7 @@ mod arena_stats_utility_tests {
         assert!(arena.ft_ptrs.capacity() > 0);
         assert!(arena.dfa_lookup.capacity() > 0);
         let expected = arena.states.capacity() * std::mem::size_of::<FaState>()
+            + arena.meta.capacity() * std::mem::size_of::<StateMeta>()
             + arena.closure_data.capacity() * std::mem::size_of::<StateId>()
             + arena.ft_ptrs.capacity() * std::mem::size_of::<usize>()
             + arena.dfa_lookup.capacity() * std::mem::size_of::<StateId>();
@@ -6496,7 +6468,7 @@ mod arena_stats_utility_tests {
         let start =
             arena.alloc_with_table(SmallTable::with_mappings(StateId::NONE, b"a", &[vt_state]));
         arena.precompute_epsilon_closures();
-        assert!(arena.states.iter().all(|state| state.closure_len == 0));
+        assert!(arena.meta.iter().all(|meta| meta.closure_len == 0));
         assert_eq!(arena.closure_data, []);
         assert_eq!(arena.closure_data.capacity(), 0);
 
@@ -8106,10 +8078,9 @@ mod nfa_merge_tests {
 
     #[test]
     fn test_truncate_states_drops_tail_and_trims_closures() {
-        // State 0 has a stored closure followed by state 1's sentinel, while the
-        // last two states have stored closures in the tail. Truncating after the
-        // sentinel must use its closure_start + 0: preserve state 0's stored
-        // prefix while dropping the tail.
+        // States 0 and 3 to 4 have stored closures; states 1 and 2 do not.
+        // Truncating to 3 must find the end of the closures from state 2, the
+        // last state that stays, not from state 3, the first that goes.
         let mut arena = StateArena::new();
         let ids: Vec<_> = (0..5).map(|_| arena.alloc()).collect();
         arena[ids[0]].table.epsilons.push(ids[1]);
@@ -8121,16 +8092,13 @@ mod nfa_merge_tests {
         assert_eq!(arena.closure_of(ids[0]), &[ids[0], ids[1]]);
         assert_eq!(arena.closure_of(ids[1]), []);
 
-        // Truncating below the current length drops the tail states and trims
-        // their closure slots without discarding the stored surviving closure.
-        arena.truncate_states(2);
-        assert_eq!(arena.len(), 2);
+        arena.truncate_states(3);
+        assert_eq!(arena.len(), 3);
         assert_eq!(arena.closure_data.len(), 2);
         assert_eq!(arena.closure_of(ids[0]), &[ids[0], ids[1]]);
-        assert_eq!(arena.closure_of(ids[1]), []);
-        assert_eq!(arena[ids[1]].closure_start, 2);
+        assert_eq!(arena.closure_of(ids[2]), []);
+        assert_eq!(arena.meta[ids[2].index()].closure_start, 2);
 
-        // Truncating to zero clears the arena and its closure buffer entirely.
         arena.truncate_states(0);
         assert!(arena.is_empty());
         assert_eq!(arena.closure_data, []);

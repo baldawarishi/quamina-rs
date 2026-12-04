@@ -3,8 +3,11 @@
 #![deny(missing_docs)]
 #![cfg_attr(miri, allow(warnings))]
 
-// Internal modules exposed as `pub` only for benchmarks (benches/matching.rs).
-// Not part of the public API — use `Quamina` instead.
+// The `#[doc(hidden)]` modules below are `pub` only so that the crate's own
+// benchmarks, examples and integration tests can use them. They are not part of
+// the public API: they can change in any release, and some of their safe
+// functions trust their arguments, so misuse can cause undefined behavior. Use
+// `Quamina` instead.
 #[doc(hidden)]
 pub mod automaton;
 mod case_folding;
@@ -20,6 +23,7 @@ pub mod regexp;
 #[doc(hidden)]
 pub mod segments_tree;
 mod shared;
+mod sync;
 mod unicode_categories;
 mod unicode_category_tables;
 
@@ -36,7 +40,6 @@ pub use crate::shared::SharedQuamina;
 
 use automaton::{FrozenFieldMatcher, NfaBuffers, ThreadSafeCoreMatcher};
 use json::Matcher;
-use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use segments_tree::SegmentsTree;
 use std::cell::RefCell;
@@ -46,6 +49,7 @@ use std::ops::Deref;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use sync::Mutex;
 
 thread_local! {
     /// Thread-local JSON flattener state, avoiding per-call Mutex overhead.
@@ -168,7 +172,7 @@ pub enum QuaminaError {
     /// Adding a pattern or matching an event panicked, for instance in the
     /// `Clone`, `Hash` or `Eq` of a pattern ID. As in Go Quamina, the panic is
     /// caught and returned as this error rather than unwinding into the caller.
-    /// A custom [`Flattener`](flattener::Flattener) runs outside that guard,
+    /// A custom [`Flattener`] runs outside that guard,
     /// so its panics still unwind. A build with `panic = "abort"` aborts
     /// instead.
     Panicked(String),

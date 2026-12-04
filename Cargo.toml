@@ -12,7 +12,6 @@ exclude = ["testdata/", "docs/", "examples/", "benches/", "fuzz/", "playground/"
 
 [dependencies]
 arc-swap = "1.7"
-parking_lot = "0.12"
 smallvec = "1.13"
 rustc-hash = "2.1"
 memchr = "2.7"
@@ -27,7 +26,6 @@ flate2 = "1.0"
 rand = "0.10"
 regex = "1"  # For benchmarking comparisons
 dhat = "0.3"
-pprof = { version = "0.15", features = ["protobuf-codec"] }  # CPU profiling for the research example
 
 [dev-dependencies.cargo-husky]
 version = "1"

@@ -2324,6 +2324,7 @@ fn test_pattern_depth_limit_counts_nesting_not_siblings() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)] // 217 s under Miri; see the Miri-friendly variant.
 fn test_deeply_nested_pattern_json_is_rejected() {
     // Parsing recurses per container, so these would overflow the stack if
     // the parser only checked depth after building the whole value.
@@ -2331,6 +2332,23 @@ fn test_deeply_nested_pattern_json_is_rejected() {
     let arrays = format!(r#"{{"a": {}1{}}}"#, "[".repeat(n), "]".repeat(n));
     let objects = format!("{}[1]{}", r#"{"a": "#.repeat(n), "}".repeat(n));
     let mut q = Quamina::new();
+    for pattern in [arrays, objects] {
+        let err = q.add_pattern("deep", &pattern).unwrap_err();
+        assert!(matches!(err, QuaminaError::PatternTooComplex(_)), "{err}");
+    }
+}
+
+/// Miri-friendly variant of test_deeply_nested_pattern_json_is_rejected, with
+/// a depth limit of 4 and 64 levels of nesting.
+#[test]
+fn test_deeply_nested_pattern_json_is_rejected_miri_friendly() {
+    let n = 64;
+    let arrays = format!(r#"{{"a": {}1{}}}"#, "[".repeat(n), "]".repeat(n));
+    let objects = format!("{}[1]{}", r#"{"a": "#.repeat(n), "}".repeat(n));
+    let mut q = QuaminaBuilder::<&str>::new()
+        .with_max_pattern_depth(4)
+        .build()
+        .unwrap();
     for pattern in [arrays, objects] {
         let err = q.add_pattern("deep", &pattern).unwrap_err();
         assert!(matches!(err, QuaminaError::PatternTooComplex(_)), "{err}");
@@ -3152,7 +3170,7 @@ struct StatsWorkload {
     // Total explicit closure entries; self-only states contribute 0 (sentinel).
     total_closure_entries: u32,
     // Maximum explicit closure size; self-only closures count as 0.
-    max_closure_len: u16,
+    max_closure_len: u32,
     pattern_ids: [usize; 3], // expected match counts for 3 events
 }
 
@@ -3332,6 +3350,26 @@ fn test_arena_stats_workloads() {
             );
         }
     }
+}
+
+/// A DFA state collects the field transitions of every NFA state in its set.
+/// After 300 `a`s, all 300 patterns `a*`, `aa*`, ... accept in one DFA state,
+/// which is more than a `u8` count can hold.
+#[test]
+#[cfg_attr(miri, ignore)] // Under Miri, `BuiltForSpeed` keeps the NFA.
+fn test_dfa_state_with_more_than_255_field_transitions() {
+    let n = 300;
+    let mut q: Quamina<usize> = Quamina::new();
+    q.set_matcher_build_mode(MatcherBuildMode::BuiltForSpeed);
+    for i in 1..=n {
+        let pattern = format!(r#"{{"x": [{{"shellstyle": "{}*"}}]}}"#, "a".repeat(i));
+        q.add_pattern(i, &pattern).unwrap();
+    }
+    let event = format!(r#"{{"x": "{}"}}"#, "a".repeat(n));
+    assert_eq!(q.matches_for_event(event.as_bytes()).unwrap().len(), n);
+    // A DFA stores no epsilon closures. A fallback to the lazy DFA or the NFA
+    // would keep the NFA closures, and the test would not reach the DFA state.
+    assert_eq!(q.matcher_stats().fanouts, 0, "expected an eager DFA");
 }
 
 /// The build mode is a performance knob only: `BuiltForComfort` (NFA) and

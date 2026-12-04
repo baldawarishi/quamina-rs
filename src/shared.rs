@@ -1,9 +1,9 @@
 //! A [`Quamina`] that threads can match against while another updates it.
 
 use crate::automaton::FrozenFieldMatcher;
+use crate::sync::Mutex;
 use crate::{MatchContext, Quamina, QuaminaError};
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -290,5 +290,29 @@ mod tests {
             }
             done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
+    }
+
+    /// As `update` documents: the changes of a panicking update are not
+    /// published, and the next update publishes them.
+    #[test]
+    fn the_next_update_publishes_the_changes_of_a_panicking_update() {
+        let shared = SharedQuamina::new(Quamina::<String>::new());
+        let event = br#"{"a": "x"}"#;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.update(|q| {
+                q.add_pattern("before".into(), r#"{"a": ["x"]}"#).unwrap();
+                panic!("panic in update");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(shared.matches_for_event(event).unwrap(), [] as [String; 0]);
+
+        shared
+            .update(|q| q.add_pattern("after".into(), r#"{"a": ["x"]}"#))
+            .unwrap();
+        assert_eq!(
+            sorted(shared.matches_for_event(event).unwrap()),
+            ["after", "before"]
+        );
     }
 }

@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+
+use crate::sync::Mutex;
 
 use super::arena::{
     LazyDfa, NfaBuffers as ArenaNfaBuffers, StateArena, StateId, Stats as ArenaStats,
