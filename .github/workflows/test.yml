@@ -22,10 +22,28 @@ jobs:
         run: cargo fmt --check
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      # -D warnings fails the build on rustdoc lints, such as a public doc that
+      # links to a private item, even if Cargo.toml stops denying warnings.
       - name: Build docs
         run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Check benchmarks compile
         run: cargo bench --no-run
+
+  # docs.rs builds with nightly rustdoc, --cfg docsrs and the crate's
+  # [package.metadata.docs.rs] settings, and Cargo.toml denies warnings, so a
+  # rustdoc lint fails the published docs. cargo-docs-rs runs the same build.
+  # The 0.8.0 docs failed this way while the stable doc build was not in CI.
+  docs-rs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/install@cargo-docs-rs
+      - name: Build docs as docs.rs does
+        run: cargo docs-rs
 
   # Miri interprets every test, so the cost is a flat per-test tax spread evenly
   # across the suite rather than a few hot spots that could be trimmed. Splitting
