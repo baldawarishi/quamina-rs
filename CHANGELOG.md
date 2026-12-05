@@ -8,6 +8,8 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-05
+
 ### Changed
 - NFA traversal reads the per-state data that it needs on each byte from a dense array; on the `pathological_epsilon` workload, matching runs about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
 - `Quamina::arena_stats().max_closure_len` is a `u32` (was `u16`), because a closure can have more than 65,535 states; code that stores it in a `u16` must convert it
@@ -15,6 +17,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Fixed
 - In `BuiltForSpeed` mode, a DFA state with more than 255 matching patterns, like after `aaa…` with patterns `a*`, `aa*`, `aaa*`, …, does not cause `matches_for_event` to fail with `QuaminaError::Panicked`
+- The documentation builds on docs.rs; for 0.8.0, two doc links failed rustdoc lints, so docs.rs has no 0.8.0 docs
 
 ## [0.8.0] — 2026-12-02
 
