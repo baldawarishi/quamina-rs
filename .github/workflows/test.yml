@@ -24,8 +24,21 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Build docs
         run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Check benchmarks compile
         run: cargo bench --no-run
+
+  # Build the docs as docs.rs does. This finds doc errors before a release.
+  docs-rs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/install@cargo-docs-rs
+      - name: Build docs as docs.rs does
+        run: cargo docs-rs
 
   # Miri interprets every test, so the cost is a flat per-test tax spread evenly
   # across the suite rather than a few hot spots that could be trimmed. Splitting
