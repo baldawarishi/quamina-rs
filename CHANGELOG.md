@@ -11,13 +11,13 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 ## [0.8.1] — 2026-12-05
 
 ### Changed
-- NFA traversal reads the per-state data that it needs on each byte from a dense array; on the `pathological_epsilon` workload, matching runs about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
-- `Quamina::arena_stats().max_closure_len` is a `u32` (was `u16`), because a closure can have more than 65,535 states; code that stores it in a `u16` must convert it
-- quamina does not depend on `parking_lot`; its locks use `std::sync::Mutex`, so six fewer crates build with it
+- NFA traversal reads per-state data from a dense array. On the `pathological_epsilon` workload, matching uses about 5% fewer instructions and has about 17% fewer L1 data-cache misses (#149)
+- `Quamina::arena_stats().max_closure_len` is a `u32` (was `u16`). A closure can have more than 65,535 states. If your code keeps this value in a `u16`, convert it
+- quamina does not use `parking_lot`. Its locks use `std::sync::Mutex`, so the build has six fewer crates
 
 ### Fixed
-- In `BuiltForSpeed` mode, a DFA state with more than 255 matching patterns, like after `aaa…` with patterns `a*`, `aa*`, `aaa*`, …, does not cause `matches_for_event` to fail with `QuaminaError::Panicked`
-- The documentation builds on docs.rs; for 0.8.0, two doc links failed rustdoc lints, so docs.rs has no 0.8.0 docs
+- In `BuiltForSpeed` mode, `matches_for_event` does not fail with `QuaminaError::Panicked` when a DFA state has more than 255 matching patterns. For example: the event value `aaa…` with the patterns `a*`, `aa*`, `aaa*`, …
+- docs.rs builds the documentation. Two bad doc links stopped the 0.8.0 build
 
 ## [0.8.0] — 2026-12-02
 
