@@ -12,8 +12,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - Synced Go upstream through e824611
 
 ### Fixed
-- An event number with no digit after its `.` or in its exponent, like `1.`, `1.e2` or `1e+`, fails with `QuaminaError::InvalidJson`; before, it was accepted (ported from Go 3655ec9)
-- An event number followed by a byte that is not `,`, `]`, `}` or whitespace, like `23z`, fails with `QuaminaError::InvalidJson` when it is the last field the patterns use; before, the early stop accepted it
+- An event number like `1.`, `1.e2`, `1e+` or `23z` fails with `QuaminaError::InvalidJson` (ported from Go 3655ec9)
 
 ## [0.8.1] — 2026-12-05
 
