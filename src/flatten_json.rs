@@ -995,19 +995,20 @@ impl<'a> FlattenContext<'a, '_> {
 
         // Validate we read at least one digit
         if self.index == digit_start {
-            let ch = self.event.get(self.index).map_or('?', |&b| b as char);
-            return Err(FlattenError::Error(
-                self.error(&format!("illegal character '{ch}' in number")),
-            ));
+            return Err(self.number_char_error("in number"));
         }
 
-        // Fractional part
+        // Fractional part - must have at least one digit after the point
         if at_byte(self.event, self.index, b'.') {
             self.index += 1;
+            let frac_start = self.index;
             while at_digit(self.event, self.index) {
                 let _prev = self.index;
                 self.index += 1;
                 debug_assert!(self.index > _prev, "read_number frac digits must advance");
+            }
+            if self.index == frac_start {
+                return Err(self.number_char_error("after '.'"));
             }
         }
 
@@ -1017,15 +1018,38 @@ impl<'a> FlattenContext<'a, '_> {
             if at_byte(self.event, self.index, b'+') || at_byte(self.event, self.index, b'-') {
                 self.index += 1;
             }
+            let exp_start = self.index;
             while at_digit(self.event, self.index) {
                 let _prev = self.index;
                 self.index += 1;
                 debug_assert!(self.index > _prev, "read_number exp digits must advance");
             }
+            if self.index == exp_start {
+                return Err(self.number_char_error("in exponent"));
+            }
+        }
+
+        // The number has to be the whole token, so a delimiter must follow.
+        // Checked here because an early stop may never read the next byte.
+        if let Some(&next) = self.event.get(self.index)
+            && !(is_whitespace(next) || matches!(next, b',' | b']' | b'}'))
+        {
+            return Err(self.number_char_error("in number"));
         }
 
         self.index -= 1; // back up so caller can advance
         Ok(FieldValue::Borrowed(&self.event[start..=self.index]))
+    }
+
+    /// Error for the unexpected byte at `self.index` while reading a number.
+    /// The index may be past the end when the event is truncated.
+    fn number_char_error(&self, place: &str) -> FlattenError {
+        match self.event.get(self.index) {
+            Some(&b) => FlattenError::Error(
+                self.error(&format!("illegal character '{}' {place}", b as char)),
+            ),
+            None => FlattenError::Error(self.error("event truncated in number")),
+        }
     }
 
     /// Read a literal (true, false, null).
@@ -1611,6 +1635,60 @@ x"#,
         for bad in &bad_cases {
             let result = state.flatten(bad.as_bytes(), &tree);
             assert!(result.is_err(), "Should reject invalid value: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_error_invalid_number() {
+        // JSON (RFC 8259) needs a digit before and after a '.', and after an
+        // 'e' and its optional sign. Most cases are from Go TestFJErrorCases.
+        let tree = make_tree(&["a"]);
+        let mut state = State::new();
+
+        let bad_cases = [
+            r#"{"a": 23z}"#,
+            r#"{"a": 23ez}"#,
+            r#"{"a" : 3.3z}"#,
+            r#"{"a" : 3.3e3z}"#,
+            r#"{"a": -.5}"#,
+            r#"{"a": 1.e2}"#,
+            r#"{"a": 1.}"#,
+            r#"{"a": 2.1e--3}"#,
+            r#"{"a": 2.1e+-3}"#,
+            r#"{"a": 1e}"#,
+            r#"{"a": 1e+}"#,
+            r#"{"a": 1E-}"#,
+            r#"{"a": .5}"#,
+            r#"{"a": -}"#,
+            r#"{"a": 1."#,
+            r#"{"a": 1e"#,
+            r#"{"a": [1.]}"#,
+            r#"{"a": [1e]}"#,
+            r#"{"b": 1., "a": 1}"#, // untracked member is still checked
+        ];
+
+        for bad in &bad_cases {
+            let result = state.flatten(bad.as_bytes(), &tree);
+            assert!(result.is_err(), "Should reject invalid number: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_valid_number_forms() {
+        let tree = make_tree(&["a"]);
+        let mut state = State::new();
+
+        let good_cases = [
+            "0", "-0", "0.5", "-0.5", "12.25", "1e5", "1E5", "1e05", "1e+2", "1.5e+2", "1.5E-2",
+            "-2.5e0",
+        ];
+
+        for good in &good_cases {
+            let event = format!(r#"{{"a": {good}}}"#);
+            let fields = state.flatten(event.as_bytes(), &tree).unwrap();
+            assert_eq!(fields.len(), 1, "{event}");
+            assert_eq!(fields[0].val.as_bytes(), good.as_bytes(), "{event}");
+            assert!(fields[0].is_number, "{event}");
         }
     }
 
