@@ -8,6 +8,12 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ## [Unreleased]
 
+### Changed
+- Synced Go upstream through e824611
+
+### Fixed
+- An event number like `1.`, `1.e2`, `1e+` or `23z` fails with `QuaminaError::InvalidJson` (ported from Go 3655ec9)
+
 ## [0.8.1] — 2026-12-05
 
 ### Changed
