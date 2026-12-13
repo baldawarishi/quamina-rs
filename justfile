@@ -98,13 +98,24 @@ kani:
 publish-check:
     cargo publish --dry-run
 
-# Publish to crates.io (requires confirmation)
+# Publish to crates.io from origin/main, then push the version tag (requires confirmation)
 [group('release')]
 publish:
-    @echo "About to publish quamina to crates.io."
-    @echo "Press Enter to continue or Ctrl-C to abort..."
-    @read _
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git fetch origin main
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+      echo "HEAD is not origin/main; check out the merged release commit first." >&2
+      exit 1
+    fi
+    tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+    echo "About to publish quamina $tag to crates.io and push tag $tag."
+    echo "Press Enter to continue or Ctrl-C to abort..."
+    read -r _
     cargo publish
+    # The tag push runs .github/workflows/release.yml, which creates the GitHub release.
+    git tag "$tag"
+    git push origin "$tag"
 
 # Run the smoke example
 [group('release')]
