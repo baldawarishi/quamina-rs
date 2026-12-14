@@ -46,7 +46,7 @@ jobs:
       - name: Check benchmarks compile
         run: cargo bench --no-run
 
-  # Build the docs as docs.rs does. This finds doc errors before a release.
+  # Finds doc errors that docs.rs would hit, before a release.
   docs-rs:
     name: docs-rs
     runs-on: ubuntu-26.04
@@ -62,10 +62,8 @@ jobs:
       - name: Build docs as docs.rs does
         run: cargo docs-rs
 
-  # Miri interprets every test, so the cost is a flat per-test tax spread evenly
-  # across the suite rather than a few hot spots that could be trimmed. Splitting
-  # the lib tests round-robin across parallel shards is what keeps the job inside
-  # its timeout; to split further, raise SHARDS and extend the matrix together.
+  # Miri slows every test about equally, so there are no hot spots to trim. Shards
+  # keep the job inside its timeout; change SHARDS and the matrix together.
   miri:
     name: miri (${{ matrix.shard }})
     runs-on: ubuntu-26.04
@@ -96,8 +94,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          # The list has to come from a Miri build: cfg(not(miri)) gates mean the
-          # suite has different members here than under a plain cargo test.
+          # List the tests under Miri, because cfg(not(miri)) removes some of them.
           cargo +nightly-2026-01-26 miri test --lib -- --list \
             | sed -n 's/: test$//p' > all-tests.txt
           test -s all-tests.txt
@@ -106,12 +103,10 @@ jobs:
           mapfile -t tests < shard.txt
           cargo +nightly-2026-01-26 miri test --lib -- \
             --exact "${tests[@]}" 2>&1 | tee out.txt
-          # libtest exits 0 when a filter matches nothing, so without this check a
-          # shard that ran none of its tests would still report green.
+          # libtest exits 0 when no filter matches, so a shard that ran nothing would pass.
           grep -q "running $expected tests" out.txt \
             || { echo "shard $SHARD: expected $expected tests, filters matched a different count"; exit 1; }
-      # Neither of these is worth sharding: the doctests take a few seconds and the
-      # integration target's only test is cfg-ignored under Miri.
+      # Not worth sharding: the doctests take seconds, and Miri ignores the integration test.
       - name: Run Miri on doctests
         if: ${{ matrix.shard == 0 }}
         run: cargo +nightly-2026-01-26 miri test --doc
@@ -131,9 +126,8 @@ jobs:
         run: rustup toolchain install nightly --profile minimal --no-self-update && rustup default nightly
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz@0.13.2 --locked
-      # -timeout fails the job on any input that runs over 10s and saves it for
-      # the crash log below. libFuzzer's default is 1200s, past the job timeout,
-      # so a hang would be cancelled with nothing to reproduce it from.
+      # -timeout=10 fails on an input that runs over 10s and saves it for the crash
+      # log. libFuzzer's default of 1200s outlasts the job, leaving nothing to reproduce.
       - name: Fuzz flatten_json (200s)
         run: cargo +nightly fuzz run fuzz_flatten_json -- -max_total_time=200 -timeout=10
       - name: Fuzz add_pattern (200s)

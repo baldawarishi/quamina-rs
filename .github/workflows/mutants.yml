@@ -16,9 +16,8 @@ defaults:
     shell: bash
 
 jobs:
-  # Mutates only the lines a PR changed, so it finishes in seconds and fails when
-  # a changed line of production code has no test covering it. No Rust changes =>
-  # no mutants => pass.
+  # Mutates only the lines a PR changed, and fails when no test catches a mutant of
+  # a changed line. A PR without Rust changes passes.
   incremental:
     name: incremental
     if: ${{ github.event_name == 'pull_request' }}
@@ -74,8 +73,8 @@ jobs:
           path: mutants.out/
           retention-days: 30
 
-  # Whole-tree sweep, sharded. Too slow for a per-PR gate; run on demand as the
-  # authoritative 0-missed / 0-timeout check.
+  # Sweeps the whole tree. Too slow for every PR; run it by hand to confirm 0 missed
+  # and 0 timeouts.
   full:
     name: full (shard ${{ matrix.shard }}/8)
     if: ${{ github.event_name == 'workflow_dispatch' }}
