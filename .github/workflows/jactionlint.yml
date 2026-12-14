@@ -3,9 +3,10 @@ name: jactionlint
 # Checks the workflows and dependabot.yml with the pedantic profile that
 # .github/jactionlint.yaml selects. shellcheck on the runner checks the `run:`
 # scripts.
+# It is a required check, so it runs on every PR: a paths filter would leave
+# PRs that do not touch .github waiting for it forever.
 on:
   pull_request:
-    paths: [".github/**"]
 
 permissions: {}
 
@@ -13,9 +14,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   jactionlint:
-    runs-on: ubuntu-latest
+    name: jactionlint
+    runs-on: ubuntu-26.04
     timeout-minutes: 2
     permissions:
       contents: read

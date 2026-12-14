@@ -12,23 +12,25 @@ concurrency:
   group: "pages"
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
+    name: build-and-deploy
+    runs-on: ubuntu-26.04
     timeout-minutes: 3
     permissions:
-      contents: write
+      contents: write # push the built site to the gh-pages branch
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown && rustup default stable
 
       - name: Build WASM
         run: |
