@@ -41,6 +41,8 @@ jobs:
         run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Check the crate packages and builds as published
+        run: cargo package --locked
       - name: Check benchmarks compile
         run: cargo bench --no-run
 

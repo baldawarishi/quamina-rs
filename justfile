@@ -93,28 +93,14 @@ fuzz duration="600":
 kani:
     cargo kani --output-format terse
 
-# Package and build the crate the way the release workflow publishes it
+# Push the tag for the Cargo.toml version; the release workflow checks it and publishes after approval
 [group('release')]
-publish-check:
-    cargo publish --dry-run --locked
-
-# Tag origin/main with the crate version and push it; GitHub publishes after approval
-[group('release')]
-publish: publish-check
+publish:
     #!/usr/bin/env bash
     set -euo pipefail
-    git fetch origin main
-    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-      echo "HEAD is not origin/main; check out the merged release commit first." >&2
-      exit 1
-    fi
     tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-    echo "About to push tag $tag, which publishes quamina $tag to crates.io once approved."
-    echo "Press Enter to continue or Ctrl-C to abort..."
-    read -r _
     git tag "$tag"
     git push origin "$tag"
-    echo "Approve the publish: https://github.com/baldawarishi/quamina-rs/actions/workflows/release.yml"
 
 # Run the smoke example
 [group('release')]
