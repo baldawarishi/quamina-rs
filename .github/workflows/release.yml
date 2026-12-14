@@ -1,10 +1,8 @@
 name: Release
 
-# A pushed version tag publishes the crate to crates.io through Trusted
-# Publishing, then creates the GitHub release from the CHANGELOG. The
-# `release` environment holds the publish until a reviewer approves it.
-# Run this by hand to create the GitHub release for an already published tag;
-# a manual run does not publish.
+# Pushing a version tag publishes the crate to crates.io after approval, then
+# creates the GitHub release from the CHANGELOG. A manual run only creates the
+# GitHub release, for a version already on crates.io.
 on:
   push:
     tags: ["v*"]
@@ -16,7 +14,7 @@ on:
 
 permissions: {}
 
-# A release that has started runs to the end; a second run for the same tag waits.
+# Never cancel a release in progress.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
@@ -38,8 +36,7 @@ jobs:
     outputs:
       notes: ${{ steps.notes.outputs.notes }}
     steps:
-      # The commit that publish checks out on a push, and the tag itself on a manual
-      # run; a bare tag name could resolve to a branch of the same name instead.
+      # Check the commit that publish uploads. A bare tag name could match a branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}

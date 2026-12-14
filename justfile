@@ -93,7 +93,7 @@ fuzz duration="600":
 kani:
     cargo kani --output-format terse
 
-# Push the tag for the Cargo.toml version; the release workflow checks it and publishes after approval
+# Tag the Cargo.toml version and push it; the release workflow publishes after approval
 [group('release')]
 publish:
     #!/usr/bin/env bash
