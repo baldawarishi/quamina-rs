@@ -93,18 +93,14 @@ fuzz duration="600":
 kani:
     cargo kani --output-format terse
 
-# Dry-run cargo publish
-[group('release')]
-publish-check:
-    cargo publish --dry-run
-
-# Publish to crates.io (requires confirmation)
+# Tag the Cargo.toml version and push it; the release workflow publishes after approval
 [group('release')]
 publish:
-    @echo "About to publish quamina to crates.io."
-    @echo "Press Enter to continue or Ctrl-C to abort..."
-    @read _
-    cargo publish
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="v$(awk -F'"' '/^version = /{ print $2; exit }' Cargo.toml)"
+    git tag "$tag"
+    git push origin "$tag"
 
 # Run the smoke example
 [group('release')]
