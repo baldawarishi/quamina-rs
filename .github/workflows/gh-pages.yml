@@ -1,9 +1,10 @@
 name: Deploy Playground to GitHub Pages
 
+# Deploys on each version tag, so the live playground runs the latest release.
+# Run it by hand to deploy main.
 on:
   push:
-    branches: [ main ]
-    paths: [ 'playground/**' ]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions: {}
@@ -31,6 +32,11 @@ jobs:
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown && rustup default stable
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: wasm-pack@0.15.1
 
       - name: Build WASM
         run: |
