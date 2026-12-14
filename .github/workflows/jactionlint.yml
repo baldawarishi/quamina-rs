@@ -1,8 +1,8 @@
 name: jactionlint
 
-# Checks the workflows and dependabot.yml for bugs, security holes and missing
-# pins, permissions, timeouts and concurrency groups. shellcheck on the runner
-# checks the `run:` scripts.
+# Checks the workflows and dependabot.yml with the pedantic profile that
+# .github/jactionlint.yaml selects. shellcheck on the runner checks the `run:`
+# scripts.
 on:
   pull_request:
     paths: [".github/**"]
@@ -24,3 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/jactionlint@a802612e0846e690cda57bfdd3113b53cf4683a2 # v2.7.2
+        with:
+          # Fail on findings of every level, and when an online lookup fails.
+          strict-exit: true
+          online: strict
