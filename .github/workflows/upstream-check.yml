@@ -7,13 +7,21 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: read
   issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check upstream
         id: check
@@ -37,6 +45,7 @@ jobs:
         if: steps.check.outputs.behind == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BODY: ${{ steps.check.outputs.body }}
         run: |
           TITLE="Upstream sync: timbray/quamina has new commits"
 
@@ -45,7 +54,7 @@ jobs:
 
           gh issue create --title "$TITLE" --body "$(cat <<EOF
           \`\`\`
-          ${{ steps.check.outputs.body }}
+          ${BODY}
           \`\`\`
           EOF
           )" --label upstream-sync
