@@ -1,10 +1,8 @@
 name: jactionlint
 
-# Checks the workflows and dependabot.yml with the pedantic profile that
-# .github/jactionlint.yaml selects. shellcheck on the runner checks the `run:`
-# scripts.
-# It is a required check, so it runs on every PR: a paths filter would leave
-# PRs that do not touch .github waiting for it forever.
+# Uses the profile in .github/jactionlint.yaml; shellcheck checks the `run:` scripts.
+# This is a required check, so it has no paths filter: PRs that skip .github
+# would wait for it forever.
 on:
   pull_request:
 

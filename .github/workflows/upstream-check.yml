@@ -37,7 +37,7 @@ jobs:
           OUTPUT="$(./scripts/check-upstream.sh 2>&1)" || true
           echo "$OUTPUT"
 
-          # Parse count from script output ("23 new commit(s) since ...")
+          # The script prints "N new commit(s) since <sha>:" only when upstream is ahead.
           if grep -q "new commit(s)" <<< "$OUTPUT"; then
             echo "behind=true" >> "$GITHUB_OUTPUT"
             {
@@ -55,7 +55,8 @@ jobs:
         run: |
           TITLE="Upstream sync: timbray/quamina has new commits"
 
-          # stale upstream-sync issues.
+          # List the open sync issues before creating the new one, so the loop below
+          # closes only the old ones.
           EXISTING="$(gh issue list --label upstream-sync --state open --json number --jq '.[].number')"
 
           gh issue create --title "$TITLE" --body "$(cat <<EOF
@@ -65,7 +66,6 @@ jobs:
           EOF
           )" --label upstream-sync
 
-          # close stale issue(s)
           for num in $EXISTING; do
             gh issue close "$num" --comment "Superseded by newer check."
           done
