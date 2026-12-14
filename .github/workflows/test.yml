@@ -97,8 +97,9 @@ jobs:
           test -s all-tests.txt
           awk -v n="$SHARDS" -v k="$SHARD" 'NR % n == k' all-tests.txt > shard.txt
           expected=$(awk 'END {print NR}' shard.txt)
+          mapfile -t tests < shard.txt
           cargo +nightly-2026-01-26 miri test --lib -- \
-            --exact $(tr '\n' ' ' < shard.txt) 2>&1 | tee out.txt
+            --exact "${tests[@]}" 2>&1 | tee out.txt
           # libtest exits 0 when a filter matches nothing, so without this check a
           # shard that ran none of its tests would still report green.
           grep -q "running $expected tests" out.txt \

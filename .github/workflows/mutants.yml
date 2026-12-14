@@ -44,19 +44,21 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          echo "## Mutation results (changed lines)" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          for f in caught missed timeout unviable; do
-            count=$(wc -l < "mutants.out/${f}.txt" 2>/dev/null || echo 0)
-            echo "- **${f}**: ${count}" >> "$GITHUB_STEP_SUMMARY"
-          done
-          if [ -s mutants.out/missed.txt ]; then
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "### Missed mutants" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "## Mutation results (changed lines)"
+            echo ""
+            for f in caught missed timeout unviable; do
+              count=$(wc -l < "mutants.out/${f}.txt" 2>/dev/null || echo 0)
+              echo "- **${f}**: ${count}"
+            done
+            if [ -s mutants.out/missed.txt ]; then
+              echo ""
+              echo "### Missed mutants"
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
         if: always()
@@ -95,19 +97,21 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          echo "## Mutation results (shard ${{ matrix.shard }}/8)" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          for f in caught missed timeout unviable; do
-            count=$(wc -l < "mutants.out/${f}.txt" 2>/dev/null || echo 0)
-            echo "- **${f}**: ${count}" >> "$GITHUB_STEP_SUMMARY"
-          done
-          if [ -s mutants.out/missed.txt ]; then
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "### Missed mutants" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            cat mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "## Mutation results (shard ${{ matrix.shard }}/8)"
+            echo ""
+            for f in caught missed timeout unviable; do
+              count=$(wc -l < "mutants.out/${f}.txt" 2>/dev/null || echo 0)
+              echo "- **${f}**: ${count}"
+            done
+            if [ -s mutants.out/missed.txt ]; then
+              echo ""
+              echo "### Missed mutants"
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
         if: always()
