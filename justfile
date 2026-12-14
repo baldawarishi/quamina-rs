@@ -98,7 +98,7 @@ kani:
 publish:
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+    tag="v$(awk -F'"' '/^version = /{ print $2; exit }' Cargo.toml)"
     git tag "$tag"
     git push origin "$tag"
 
