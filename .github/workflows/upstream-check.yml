@@ -6,25 +6,39 @@ on:
     - cron: "0 9 * * 1"
   workflow_dispatch:
 
-permissions:
-  issues: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      issues: write # open the sync issue and close the ones it supersedes
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check upstream
         id: check
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           OUTPUT="$(./scripts/check-upstream.sh 2>&1)" || true
           echo "$OUTPUT"
 
           # Parse count from script output ("23 new commit(s) since ...")
-          if echo "$OUTPUT" | grep -q "new commit(s)"; then
+          if grep -q "new commit(s)" <<< "$OUTPUT"; then
             echo "behind=true" >> "$GITHUB_OUTPUT"
             {
               echo "body<<EOF"
@@ -34,9 +48,10 @@ jobs:
           fi
 
       - name: Create or update issue
-        if: steps.check.outputs.behind == 'true'
+        if: ${{ steps.check.outputs.behind == 'true' }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ steps.check.outputs.body }}
         run: |
           TITLE="Upstream sync: timbray/quamina has new commits"
 
@@ -45,7 +60,7 @@ jobs:
 
           gh issue create --title "$TITLE" --body "$(cat <<EOF
           \`\`\`
-          ${{ steps.check.outputs.body }}
+          ${BODY}
           \`\`\`
           EOF
           )" --label upstream-sync
