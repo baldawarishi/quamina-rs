@@ -32,15 +32,17 @@ jobs:
   prepare:
     name: prepare
     runs-on: ubuntu-26.04
-    timeout-minutes: 2
+    timeout-minutes: 4
     permissions:
       contents: read
     outputs:
       notes: ${{ steps.notes.outputs.notes }}
     steps:
+      # The commit that publish checks out on a push, and the tag itself on a manual
+      # run; a bare tag name could resolve to a branch of the same name instead.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -55,6 +57,12 @@ jobs:
             echo "::error::Tag $TAG does not match Cargo.toml version $version"
             exit 1
           fi
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+      - name: Check the crate packages and builds as published
+        run: cargo package --locked
 
       - name: Extract the CHANGELOG section
         id: notes
@@ -92,8 +100,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      # CI's `cargo package --locked` already built this commit on main, so the job
-      # that holds the publishing token does not compile anything.
+      # prepare already packaged and built this commit, so the job that holds the
+      # publishing token does not compile anything.
       - name: Publish to crates.io
         run: cargo publish --locked --no-verify
         env:
