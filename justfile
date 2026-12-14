@@ -93,14 +93,14 @@ fuzz duration="600":
 kani:
     cargo kani --output-format terse
 
-# Dry-run cargo publish
+# Package and build the crate the way the release workflow publishes it
 [group('release')]
 publish-check:
-    cargo publish --dry-run
+    cargo publish --dry-run --locked
 
 # Tag origin/main with the crate version and push it; GitHub publishes after approval
 [group('release')]
-publish:
+publish: publish-check
     #!/usr/bin/env bash
     set -euo pipefail
     git fetch origin main
