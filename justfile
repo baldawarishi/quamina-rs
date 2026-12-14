@@ -98,7 +98,7 @@ kani:
 publish-check:
     cargo publish --dry-run
 
-# Publish to crates.io from origin/main, then push the version tag (requires confirmation)
+# Tag origin/main with the crate version and push it; GitHub publishes after approval
 [group('release')]
 publish:
     #!/usr/bin/env bash
@@ -109,13 +109,12 @@ publish:
       exit 1
     fi
     tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-    echo "About to publish quamina $tag to crates.io and push tag $tag."
+    echo "About to push tag $tag, which publishes quamina $tag to crates.io once approved."
     echo "Press Enter to continue or Ctrl-C to abort..."
     read -r _
-    cargo publish
-    # The tag push runs .github/workflows/release.yml, which creates the GitHub release.
     git tag "$tag"
     git push origin "$tag"
+    echo "Approve the publish: https://github.com/baldawarishi/quamina-rs/actions/workflows/release.yml"
 
 # Run the smoke example
 [group('release')]

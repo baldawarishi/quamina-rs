@@ -1,32 +1,43 @@
 name: Release
 
-# Creates the GitHub release for a pushed version tag. `just publish`
-# pushes the tag after `cargo publish`; run this by hand to backfill a tag.
+# A pushed version tag publishes the crate to crates.io through Trusted
+# Publishing, then creates the GitHub release from the CHANGELOG. The
+# `release` environment holds the publish until a reviewer approves it.
+# Run this by hand to create the GitHub release for an already published tag;
+# a manual run does not publish.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release, like v0.8.1"
+        description: "Published tag to release, like v0.8.1"
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+    outputs:
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
+          fetch-depth: 0
 
-      - name: Check the tag matches Cargo.toml
+      - name: Check the tag is on main and matches Cargo.toml
         run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           if [ "v$version" != "$TAG" ]; then
             echo "::error::Tag $TAG does not match Cargo.toml version $version"
@@ -34,6 +45,7 @@ jobs:
           fi
 
       - name: Extract the CHANGELOG section
+        id: notes
         run: |
           awk -v header="## [${TAG#v}]" '
             index($0, header) == 1 { found = 1; next }
@@ -44,8 +56,43 @@ jobs:
             echo "::error::CHANGELOG.md has no notes for ${TAG#v}"
             exit 1
           fi
+          {
+            echo "notes<<NOTES_EOF"
+            cat notes.md
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
 
+  publish:
+    needs: prepare
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release:
+    needs: [prepare, publish]
+    # Runs after a successful publish, or alone on a manual run.
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    steps:
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          printf '%s\n' "$NOTES" > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --verify-tag
