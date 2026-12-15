@@ -3780,6 +3780,63 @@ fn test_numeric_comparison_both_bounds_exclusive() {
     );
 }
 
+/// An exclusive lower bound must reject the boundary value when the encoded
+/// lower bound is a prefix of the encoded upper bound (issue #285).
+#[test]
+fn test_numeric_comparison_exclusive_lower_bound_prefix_of_upper() {
+    let mut q = Quamina::<&str>::new();
+    q.add_pattern("a", r#"{"a": [{"numeric": [">", 0, "<", 100]}]}"#)
+        .unwrap();
+    q.add_pattern("b", r#"{"b": [{"numeric": [">", 2, "<=", 5]}]}"#)
+        .unwrap();
+    assert_no_match!(q, r#"{"a": 0}"#, "exclusive lower must reject 0");
+    assert_matches!(q, r#"{"a": 1}"#, vec!["a"]);
+    assert_matches!(q, r#"{"a": 0.5}"#, vec!["a"]);
+    assert_no_match!(q, r#"{"b": 2}"#, "exclusive lower must reject 2");
+    assert_matches!(q, r#"{"b": 2.5}"#, vec!["b"]);
+    assert_matches!(q, r#"{"b": 5}"#, vec!["b"]);
+}
+
+/// Every range must agree with a plain numeric comparison, at the bounds,
+/// between them and just outside them, for all four inclusivity combinations.
+#[test]
+fn test_numeric_range_matches_plain_comparison() {
+    let bounds: &[(f64, f64)] = &[
+        (0.0, 100.0),
+        (2.0, 5.0),
+        (1.0, 5.0),
+        (-5.0, 5.0),
+        (-100.0, -1.0),
+        (0.0, 0.5),
+        (1.0, 1.5),
+        (10.0, 1000.0),
+        (0.25, 0.75),
+        (3.0, 3.000001),
+    ];
+    for &(lo, hi) in bounds {
+        let mut probes = vec![lo, hi, f64::midpoint(lo, hi), lo - 1.0, hi + 1.0];
+        for v in [lo, hi] {
+            probes.push(v - 0.001);
+            probes.push(v + 0.001);
+        }
+        for (lo_op, lo_incl) in [(">", false), (">=", true)] {
+            for (hi_op, hi_incl) in [("<", false), ("<=", true)] {
+                let mut q = Quamina::<&str>::new();
+                let pattern =
+                    format!(r#"{{"x": [{{"numeric": ["{lo_op}", {lo}, "{hi_op}", {hi}]}}]}}"#);
+                q.add_pattern("r", &pattern).unwrap();
+                for &v in &probes {
+                    let above = if lo_incl { v >= lo } else { v > lo };
+                    let below = if hi_incl { v <= hi } else { v < hi };
+                    let event = format!(r#"{{"x": {v}}}"#);
+                    let got = !q.matches_for_event(event.as_bytes()).unwrap().is_empty();
+                    assert_eq!(got, above && below, "pattern {pattern}, event {event}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_numeric_comparison_invalid_patterns() {
     let mut q = Quamina::<&str>::new();

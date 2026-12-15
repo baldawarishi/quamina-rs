@@ -4003,10 +4003,20 @@ fn make_range_arena_fa_step(
         return arena.alloc();
     }
 
-    // Only lower done - we've established input >= lower, now just check upper
+    // Only lower done - input equals lower so far. Any further byte makes
+    // input > lower, so only the upper bound is left to check: delegate to
+    // the less-than step. But that step accepts VALUE_TERMINATOR here (input
+    // shorter than upper), and input ending here means input == lower, which
+    // only an inclusive lower bound accepts.
     if lower_done {
-        // Delegate to upper-only check (less-than)
-        return make_less_arena_fa_step(upper_q, index, upper_incl, match_state, arena);
+        let start = make_less_arena_fa_step(upper_q, index, upper_incl, match_state, arena);
+        if !lower_incl {
+            let mut unpacked = [StateId::NONE; BYTE_CEILING];
+            unpack_arena_table(&arena[start].table, &mut unpacked);
+            unpacked[ARENA_VALUE_TERMINATOR as usize] = StateId::NONE;
+            arena[start].table.pack(&unpacked);
+        }
+        return start;
     }
 
     // Only upper done - we've established input <= upper, now just check lower

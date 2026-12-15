@@ -13,6 +13,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Fixed
 - An event number like `1.`, `1.e2`, `1e+` or `23z` fails with `QuaminaError::InvalidJson` (ported from Go 3655ec9)
+- A numeric range with an exclusive lower bound and an upper bound does not match the lower bound. Before, `[">", 0, "<", 100]` matched `0` and `[">", 2, "<=", 5]` matched `2` (#285)
 
 ## [0.8.1] — 2026-12-05
 
