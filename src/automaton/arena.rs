@@ -4006,7 +4006,15 @@ fn make_range_arena_fa_step(
     // Only lower done - we've established input >= lower, now just check upper
     if lower_done {
         // Delegate to upper-only check (less-than)
-        return make_less_arena_fa_step(upper_q, index, upper_incl, match_state, arena);
+        let start = make_less_arena_fa_step(upper_q, index, upper_incl, match_state, arena);
+        // An input that ends here equals lower. Reject it if lower is exclusive.
+        if !lower_incl {
+            let mut unpacked = [StateId::NONE; BYTE_CEILING];
+            unpack_arena_table(&arena[start].table, &mut unpacked);
+            unpacked[ARENA_VALUE_TERMINATOR as usize] = StateId::NONE;
+            arena[start].table.pack(&unpacked);
+        }
+        return start;
     }
 
     // Only upper done - we've established input <= upper, now just check lower

@@ -3780,6 +3780,45 @@ fn test_numeric_comparison_both_bounds_exclusive() {
     );
 }
 
+/// A range matches the same values as a plain numeric comparison (#285).
+#[test]
+fn test_numeric_range_matches_plain_comparison() {
+    let bounds: &[(f64, f64)] = &[
+        (0.0, 100.0),
+        (2.0, 5.0),
+        (1.0, 5.0),
+        (-5.0, 5.0),
+        (-100.0, -1.0),
+        (0.0, 0.5),
+        (1.0, 1.5),
+        (10.0, 1000.0),
+        (0.25, 0.75),
+        (3.0, 3.000001),
+    ];
+    for &(lo, hi) in bounds {
+        let mut probes = vec![lo, hi, f64::midpoint(lo, hi), lo - 1.0, hi + 1.0];
+        for v in [lo, hi] {
+            probes.push(v - 0.001);
+            probes.push(v + 0.001);
+        }
+        for (lo_op, lo_incl) in [(">", false), (">=", true)] {
+            for (hi_op, hi_incl) in [("<", false), ("<=", true)] {
+                let mut q = Quamina::<&str>::new();
+                let pattern =
+                    format!(r#"{{"x": [{{"numeric": ["{lo_op}", {lo}, "{hi_op}", {hi}]}}]}}"#);
+                q.add_pattern("r", &pattern).unwrap();
+                for &v in &probes {
+                    let above = if lo_incl { v >= lo } else { v > lo };
+                    let below = if hi_incl { v <= hi } else { v < hi };
+                    let event = format!(r#"{{"x": {v}}}"#);
+                    let got = !q.matches_for_event(event.as_bytes()).unwrap().is_empty();
+                    assert_eq!(got, above && below, "pattern {pattern}, event {event}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_numeric_comparison_invalid_patterns() {
     let mut q = Quamina::<&str>::new();
