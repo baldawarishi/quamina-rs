@@ -212,7 +212,7 @@ Match IPv4 or IPv6 addresses with Classless Inter-Domain Routing (CIDR) notation
 Match strings with I-Regexp syntax from RFC 9485:
 
 ```json
-{"email": [{"regexp": "[a-z]+@[a-z]+\\.[a-z]+"}]}
+{"email": [{"regexp": "[a-z]+@[a-z]+~.[a-z]+"}]}
 {"code": [{"regexp": "[A-Z]{3}-[0-9]{4}"}]}
 ```
 
