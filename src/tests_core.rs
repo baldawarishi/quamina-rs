@@ -3780,25 +3780,7 @@ fn test_numeric_comparison_both_bounds_exclusive() {
     );
 }
 
-/// An exclusive lower bound must reject the boundary value when the encoded
-/// lower bound is a prefix of the encoded upper bound (issue #285).
-#[test]
-fn test_numeric_comparison_exclusive_lower_bound_prefix_of_upper() {
-    let mut q = Quamina::<&str>::new();
-    q.add_pattern("a", r#"{"a": [{"numeric": [">", 0, "<", 100]}]}"#)
-        .unwrap();
-    q.add_pattern("b", r#"{"b": [{"numeric": [">", 2, "<=", 5]}]}"#)
-        .unwrap();
-    assert_no_match!(q, r#"{"a": 0}"#, "exclusive lower must reject 0");
-    assert_matches!(q, r#"{"a": 1}"#, vec!["a"]);
-    assert_matches!(q, r#"{"a": 0.5}"#, vec!["a"]);
-    assert_no_match!(q, r#"{"b": 2}"#, "exclusive lower must reject 2");
-    assert_matches!(q, r#"{"b": 2.5}"#, vec!["b"]);
-    assert_matches!(q, r#"{"b": 5}"#, vec!["b"]);
-}
-
-/// Every range must agree with a plain numeric comparison, at the bounds,
-/// between them and just outside them, for all four inclusivity combinations.
+/// A range matches the same values as a plain numeric comparison (#285).
 #[test]
 fn test_numeric_range_matches_plain_comparison() {
     let bounds: &[(f64, f64)] = &[
