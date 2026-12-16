@@ -31,6 +31,7 @@ use super::arena::{
     make_string_arena_fa, traverse_arena_dfa, traverse_arena_dfa_backward, traverse_arena_nfa,
     traverse_lazy_dfa,
 };
+use super::cidr::canonical_ip;
 use super::mutable_matcher::{
     EventField, EventFieldRef, MultiConditionNfa, MutableFieldMatcher, MutableValueMatcher,
     traverse_lookaround_arena,
@@ -329,6 +330,9 @@ pub struct FrozenValueMatcher<X: Clone + Eq + Hash> {
     lazy_dfa: Option<Box<Mutex<LazyDfa>>>,
     /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
     suffix_arena: Option<(StateArena, StateId)>,
+    /// Separate DFA trie for CIDR patterns, walked with the canonical form of
+    /// an IP address value (see [`super::cidr`]).
+    cidr_arena: Option<(StateArena, StateId)>,
 }
 
 // SAFETY: All fields are Send+Sync when X is, except `multi_condition_nfas` which contains
@@ -351,6 +355,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             main_arena_is_nfa: false,
             lazy_dfa: None,
             suffix_arena: None,
+            cidr_arena: None,
         }
     }
 
@@ -451,6 +456,26 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
                     arena,
                     start,
                     value_to_match,
+                    &mut bufs.arena_bufs.transitions,
+                );
+
+                for &ptr in &bufs.arena_bufs.transitions {
+                    if let Some(frozen_fm) = self.transition_map.get(&ptr) {
+                        result.push(frozen_fm.clone());
+                    }
+                }
+            }
+
+            // Walk the CIDR trie with the canonical form of an IP address
+            if let Some((ref arena, start)) = self.cidr_arena
+                && !is_number
+                && let Some(canonical) = canonical_ip(value)
+            {
+                bufs.arena_bufs.transitions.clear();
+                traverse_arena_dfa(
+                    arena,
+                    start,
+                    canonical.as_slice(),
                     &mut bufs.arena_bufs.transitions,
                 );
 
@@ -685,6 +710,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             if let Some((ref arena, _)) = vm.suffix_arena {
                 arena.accumulate_matcher_stats(&mut stats);
             }
+            if let Some((ref arena, _)) = vm.cidr_arena {
+                arena.accumulate_matcher_stats(&mut stats);
+            }
             for mc in &vm.multi_condition_nfas {
                 mc.primary_arena.accumulate_matcher_stats(&mut stats);
                 for cond in &mc.conditions {
@@ -903,6 +931,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         if let Some((ref arena, _)) = vm.suffix_arena {
             stats.add(&arena.stats());
         }
+        if let Some((ref arena, _)) = vm.cidr_arena {
+            stats.add(&arena.stats());
+        }
         for mc in &vm.multi_condition_nfas {
             stats.add(&mc.primary_arena.stats());
             for cond in &mc.conditions {
@@ -1082,6 +1113,17 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
                 (arena, start)
             });
 
+        // Copy the CIDR trie, freezing its tables the same way.
+        let cidr_arena = mutable
+            .cidr_arena
+            .borrow()
+            .clone()
+            .map(|(mut arena, start)| {
+                arena.precompute_epsilon_closures();
+                arena.flatten_tables();
+                (arena, start)
+            });
+
         FrozenValueMatcher {
             singleton_match,
             singleton_transition,
@@ -1092,6 +1134,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             main_arena_is_nfa,
             lazy_dfa,
             suffix_arena,
+            cidr_arena,
         }
     }
 
