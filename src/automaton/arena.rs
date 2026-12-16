@@ -5049,9 +5049,11 @@ fn build_arena_fragment(val: &[u8], end_at: StateId, arena: &mut StateArena) -> 
 
 /// Build an arena-based FA that matches CIDR patterns (IPv4/IPv6).
 ///
-/// This is the arena equivalent of `make_cidr_fa` for chain-based FAs.
-/// For IPv4, matches IP address strings within the specified CIDR range.
-/// For IPv6, matches expanded form hex addresses.
+/// For IPv4, matches dotted-decimal address strings within the range.
+/// For IPv6, matches every textual form that RFC 4291 section 2.2 allows:
+/// groups of one to four hex digits, with or without leading zeros, in
+/// either case; one `::` in place of one or more zero groups; and the last
+/// 32 bits written as a dotted IPv4 address (`::ffff:192.0.2.1`).
 ///
 /// # Arguments
 /// * `cidr` - The CIDR pattern to match
@@ -5066,287 +5068,347 @@ pub fn make_cidr_arena_fa(
 ) -> (StateArena, StateId) {
     use crate::json::CidrPattern;
 
-    let (mut arena, start) = match cidr {
+    let mut arena = StateArena::new();
+
+    // Every form ends the same way: closing quote, value terminator, match
+    // (string values retain their quotes).
+    let match_state = arena.alloc();
+    arena[match_state].field_transitions.push(next_field);
+    let term_state = arena.alloc_with_table(SmallTable::with_mappings(
+        StateId::NONE,
+        &[ARENA_VALUE_TERMINATOR],
+        &[match_state],
+    ));
+    let close_quote_state = arena.alloc_with_table(SmallTable::with_mappings(
+        StateId::NONE,
+        b"\"",
+        &[term_state],
+    ));
+
+    let address_start = match cidr {
         CidrPattern::V4 {
             network,
             prefix_len,
-        } => make_ipv4_cidr_arena_fa(network, *prefix_len, next_field),
+        } => build_ipv4_address_arena(network, *prefix_len, close_quote_state, &mut arena),
         CidrPattern::V6 {
             network,
             prefix_len,
-        } => make_ipv6_cidr_arena_fa(network, *prefix_len, next_field),
+        } => build_ipv6_address_arena(network, *prefix_len, close_quote_state, &mut arena),
     };
+
+    // Prepend opening quote: " → address
+    let start = arena.alloc_with_table(SmallTable::with_mappings(
+        StateId::NONE,
+        b"\"",
+        &[address_start],
+    ));
     arena.precompute_epsilon_closures();
     (arena, start)
 }
 
-/// Build arena FA for IPv4 CIDR matching.
-fn make_ipv4_cidr_arena_fa(
+/// The `[min, max]` values a `bits`-wide field may take when the first
+/// `prefix_bits` of it are fixed to those of `value`.
+const fn cidr_field_range(value: u16, bits: u32, prefix_bits: u32) -> (u16, u16) {
+    let full = u16::MAX >> (16 - bits);
+    if prefix_bits >= bits {
+        (value, value)
+    } else if prefix_bits == 0 {
+        (0, full)
+    } else {
+        let host_mask = full >> prefix_bits;
+        let base = value & !host_mask & full;
+        // `base` has no host bits set, so adding the mask sets them all.
+        (base, base + host_mask)
+    }
+}
+
+/// Build a state with one transition per `(byte, target)` pair and the given
+/// epsilon transitions.
+fn alloc_state(
+    arena: &mut StateArena,
+    mappings: &[(u8, StateId)],
+    epsilons: &[StateId],
+) -> StateId {
+    let (bytes, targets): (Vec<u8>, Vec<StateId>) = mappings.iter().copied().unzip();
+    let state = arena.alloc_with_table(SmallTable::with_mappings(StateId::NONE, &bytes, &targets));
+    arena[state].table.epsilons = SmallVec::from_slice(epsilons);
+    state
+}
+
+/// Build arena FA for a dotted-decimal IPv4 address in the CIDR range
+/// `network/prefix_len`, continuing to `continuation` after the last octet.
+fn build_ipv4_address_arena(
     network: &[u8; 4],
     prefix_len: u8,
-    next_field: Arc<FieldMatcher>,
-) -> (StateArena, StateId) {
-    let mut arena = StateArena::new();
-
-    // Create match state
-    let match_state = arena.alloc();
-    arena[match_state].field_transitions.push(next_field);
-
-    // Create terminator state: " → VT → match
-    // (closing quote before value terminator, since string values retain quotes)
-    let term_state = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        &[ARENA_VALUE_TERMINATOR],
-        &[match_state],
-    ));
-    let close_quote_state = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        b"\"",
-        &[term_state],
-    ));
+    continuation: StateId,
+    arena: &mut StateArena,
+) -> StateId {
+    let prefix_len = u32::from(prefix_len);
+    let mut current_state = continuation;
 
     // Build from right to left (last octet first)
-    let mut current_state = close_quote_state;
+    for octet_idx in (0..4u32).rev() {
+        let prefix_bits = prefix_len.saturating_sub(octet_idx * 8);
+        let (min_val, max_val) =
+            cidr_field_range(u16::from(network[octet_idx as usize]), 8, prefix_bits);
+        let octet = |v: u16| u8::try_from(v).expect("an 8-bit field range stays below 256");
+        let (min_val, max_val) = (octet(min_val), octet(max_val));
 
-    for octet_idx in (0..4).rev() {
-        // Calculate bit constraints for this octet
-        let octet_start_bit = octet_idx * 8;
-        let octet_end_bit = octet_start_bit + 8;
-
-        let (min_val, max_val) = if prefix_len as usize >= octet_end_bit {
-            // All 8 bits constrained - exact match
-            (network[octet_idx], network[octet_idx])
-        } else if (prefix_len as usize) <= octet_start_bit {
-            // No bits constrained - any value 0-255
-            (0u8, 255u8)
-        } else {
-            // Partial constraint
-            let constrained_bits = prefix_len as usize - octet_start_bit;
-            let mask = !0u8 << (8 - constrained_bits);
-            let base = network[octet_idx] & mask;
-            let range_size = 1u16 << (8 - constrained_bits);
-            (base, (u16::from(base) + range_size - 1).min(255) as u8)
-        };
-
-        // Build FA for this octet range
-        let octet_start = build_octet_range_arena_fa(min_val, max_val, current_state, &mut arena);
+        let octet_start = build_octet_range_arena_fa(min_val, max_val, current_state, arena);
 
         // If not first octet, prepend dot
-        if octet_idx > 0 {
-            current_state = arena.alloc_with_table(SmallTable::with_mappings(
-                StateId::NONE,
-                b".",
-                &[octet_start],
-            ));
+        current_state = if octet_idx > 0 {
+            alloc_state(arena, &[(b'.', octet_start)], &[])
         } else {
-            current_state = octet_start;
-        }
+            octet_start
+        };
     }
 
-    // Prepend opening quote: " → first_octet
-    let open_quote_start = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        b"\"",
-        &[current_state],
-    ));
-
-    (arena, open_quote_start)
+    current_state
 }
 
-/// Build arena FA for IPv6 CIDR matching.
-fn make_ipv6_cidr_arena_fa(
+/// Build arena FA for any textual form of an IPv6 address in the CIDR range
+/// `network/prefix_len`, continuing to `continuation` after the address.
+///
+/// An address is written as a left part, optionally followed by `::` and a
+/// right part. Without `::`, the left part holds all eight groups. With it,
+/// the left part holds groups `0..i`, the `::` stands for the zero groups
+/// `i..j` (at least one), and the right part holds groups `j..8`. Groups 6
+/// and 7 may together be written as a dotted IPv4 address, in either part.
+///
+/// The automaton follows that shape:
+/// - `right[j]` reads groups `j..8` of the right part.
+/// - `compressed[i]` follows a `::` that starts at group `i`; it has an
+///   epsilon to each `right[j]` whose skipped groups `i..j` may all be zero.
+/// - `left[i]` reads group `i` of the left part, then `:` and either the
+///   next group or a second `:` that starts the compressed run.
+fn build_ipv6_address_arena(
     network: &[u8; 16],
     prefix_len: u8,
-    next_field: Arc<FieldMatcher>,
-) -> (StateArena, StateId) {
-    let mut arena = StateArena::new();
-
-    // Create match state
-    let match_state = arena.alloc();
-    arena[match_state].field_transitions.push(next_field);
-
-    // Create terminator state: " → VT → match
-    let term_state = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        &[ARENA_VALUE_TERMINATOR],
-        &[match_state],
-    ));
-    let close_quote_state = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        b"\"",
-        &[term_state],
-    ));
-
-    // Build from right to left
-    let mut current_state = close_quote_state;
-
-    for group_idx in (0..8).rev() {
-        let byte_idx = group_idx * 2;
-        let group_start_bit = group_idx * 16;
-        let group_end_bit = group_start_bit + 16;
-
-        let group_value = u16::from_be_bytes([network[byte_idx], network[byte_idx + 1]]);
-
-        let (min_val, max_val) = if prefix_len as usize >= group_end_bit {
-            (group_value, group_value)
-        } else if (prefix_len as usize) <= group_start_bit {
-            (0u16, 0xffffu16)
-        } else {
-            let constrained_bits = prefix_len as usize - group_start_bit;
-            let mask = !0u16 << (16 - constrained_bits);
-            let base = group_value & mask;
-            let range_size = 1u32 << (16 - constrained_bits);
-            (base, (u32::from(base) + range_size - 1).min(0xffff) as u16)
-        };
-
-        // Build FA for this hex group
-        let group_start =
-            build_ipv6_group_range_arena_fa(min_val, max_val, current_state, &mut arena);
-
-        // If not first group, prepend colon
-        if group_idx > 0 {
-            current_state = arena.alloc_with_table(SmallTable::with_mappings(
-                StateId::NONE,
-                b":",
-                &[group_start],
-            ));
-        } else {
-            current_state = group_start;
-        }
+    continuation: StateId,
+    arena: &mut StateArena,
+) -> StateId {
+    let mut ranges = [(0u16, 0u16); 8];
+    let mut prefix_bits = u32::from(prefix_len);
+    for (range, value) in ranges.iter_mut().zip(network.chunks_exact(2)) {
+        *range = cidr_field_range(u16::from_be_bytes([value[0], value[1]]), 16, prefix_bits);
+        prefix_bits = prefix_bits.saturating_sub(16);
     }
 
-    // Prepend opening quote: " → first_group
-    let open_quote_start = arena.alloc_with_table(SmallTable::with_mappings(
-        StateId::NONE,
-        b"\"",
-        &[current_state],
-    ));
+    // Groups 6 and 7 written as dotted IPv4; its prefix covers bits 96..128.
+    let ipv4_network = [network[12], network[13], network[14], network[15]];
+    let ipv4_prefix = prefix_len.saturating_sub(96);
+    let ipv4_tail = build_ipv4_address_arena(&ipv4_network, ipv4_prefix, continuation, arena);
 
-    (arena, open_quote_start)
+    // right[j] for j in 1..=8; right[8] is the end of the address.
+    let mut right = [StateId::NONE; 9];
+    right[8] = continuation;
+    for group in (1..8).rev() {
+        let after = if group == 7 {
+            continuation
+        } else {
+            alloc_state(arena, &[(b':', right[group + 1])], &[])
+        };
+        let (min, max) = ranges[group];
+        let hex = build_hex_group_range_arena(min, max, after, arena);
+        right[group] = if group == 6 {
+            alloc_state(arena, &[], &[hex, ipv4_tail])
+        } else {
+            hex
+        };
+    }
+
+    // compressed[i] for i in 0..8: `::` stands for groups i..j.
+    let compressed: [StateId; 8] = std::array::from_fn(|start| {
+        let targets: Vec<StateId> = (start + 1..=8)
+            .take_while(|&end| ranges[end - 1].0 == 0)
+            .map(|end| right[end])
+            .collect();
+        alloc_state(arena, &[], &targets)
+    });
+
+    // left[i] for i in 0..8, built from the last group back.
+    let mut next_left = StateId::NONE;
+    for group in (0..8).rev() {
+        let after = if group == 7 {
+            continuation
+        } else {
+            // ':' then either group+1, or ':' to start the compressed run.
+            let separator = alloc_state(arena, &[(b':', compressed[group + 1])], &[next_left]);
+            alloc_state(arena, &[(b':', separator)], &[])
+        };
+        let (min, max) = ranges[group];
+        let hex = build_hex_group_range_arena(min, max, after, arena);
+        next_left = if group == 6 {
+            alloc_state(arena, &[], &[hex, ipv4_tail])
+        } else {
+            hex
+        };
+    }
+
+    // The address opens with group 0 or with a `::` that starts at group 0.
+    let leading_colon = alloc_state(arena, &[(b':', compressed[0])], &[]);
+    alloc_state(arena, &[(b':', leading_colon)], &[next_left])
 }
 
-/// Build arena FA for matching an IPv4 octet in range [min_val, max_val].
+/// A number base: its radix and the bytes that spell each digit.
+struct DigitBase {
+    radix: u32,
+    spellings: [&'static [u8]; 16],
+}
+
+/// Decimal digits, as in the octets of a dotted IPv4 address.
+const DECIMAL: DigitBase = DigitBase {
+    radix: 10,
+    spellings: [
+        b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"", b"", b"", b"", b"", b"",
+    ],
+};
+
+/// Hex digits in either case, as in the groups of an IPv6 address.
+const HEX: DigitBase = DigitBase {
+    radix: 16,
+    spellings: [
+        b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"aA", b"bB", b"cC", b"dD",
+        b"eE", b"fF",
+    ],
+};
+
+impl DigitBase {
+    /// Map every spelling of `digit` to `target`.
+    fn map_digit(&self, digit: u32, target: StateId, mappings: &mut Vec<(u8, StateId)>) {
+        let spellings = self.spellings[digit as usize];
+        mappings.extend(spellings.iter().map(|&b| (b, target)));
+    }
+
+    /// The `width` digits of `value`, most significant first.
+    fn digits(&self, value: u32, width: u32) -> Vec<u32> {
+        (0..width)
+            .rev()
+            .map(|place| value / self.radix.pow(place) % self.radix)
+            .collect()
+    }
+}
+
+/// Build arena FA for a decimal IPv4 octet in `[min_val, max_val]`, written
+/// without leading zeros.
 fn build_octet_range_arena_fa(
     min_val: u8,
     max_val: u8,
     continuation: StateId,
     arena: &mut StateArena,
 ) -> StateId {
-    // For each value, build the string representation and create an NFA
-    // Then merge all NFAs together using epsilon transitions
-
-    if min_val == max_val {
-        // Single value - just build the literal chain
-        let val_str = min_val.to_string();
-        return build_literal_chain_arena(val_str.as_bytes(), continuation, arena);
-    }
-
-    // Create a start state with epsilon transitions to each value's FA
-    let start = arena.alloc();
-    let mut value_starts = Vec::new();
-
-    for val in min_val..=max_val {
-        let val_str = val.to_string();
-        let val_start = build_literal_chain_arena(val_str.as_bytes(), continuation, arena);
-        value_starts.push(val_start);
-    }
-
-    // Add epsilon transitions to all value FAs
-    arena[start].table.epsilons = SmallVec::from_vec(value_starts);
-
-    start
+    let range = (u32::from(min_val), u32::from(max_val));
+    build_number_range_arena(&DECIMAL, range, 3, false, continuation, arena)
 }
 
-/// Build arena FA for matching an IPv6 group in range [min_val, max_val].
-fn build_ipv6_group_range_arena_fa(
+/// Build arena FA for an IPv6 group of one to four hex digits, in either
+/// case and with any leading zeros, whose value is in `[min_val, max_val]`.
+fn build_hex_group_range_arena(
     min_val: u16,
     max_val: u16,
     continuation: StateId,
     arena: &mut StateArena,
 ) -> StateId {
-    // For efficiency, special case full range (any hex value)
-    if min_val == 0 && max_val == 0xffff {
-        return build_any_hex_group_arena(continuation, arena);
-    }
-
-    if min_val == max_val {
-        // Single value
-        let val_str = format!("{min_val:x}");
-        return build_literal_chain_arena(val_str.as_bytes(), continuation, arena);
-    }
-
-    // Create a start state with epsilon transitions to each value's FA
-    let start = arena.alloc();
-    let mut value_starts = Vec::new();
-
-    for val in min_val..=max_val {
-        let val_str = format!("{val:x}");
-        let val_start = build_literal_chain_arena(val_str.as_bytes(), continuation, arena);
-        value_starts.push(val_start);
-    }
-
-    arena[start].table.epsilons = SmallVec::from_vec(value_starts);
-
-    start
+    let range = (u32::from(min_val), u32::from(max_val));
+    build_number_range_arena(&HEX, range, 4, true, continuation, arena)
 }
 
-/// Build a literal chain in the arena.
-fn build_literal_chain_arena(val: &[u8], continuation: StateId, arena: &mut StateArena) -> StateId {
-    let mut current = continuation;
-    for &byte in val.iter().rev() {
-        current = arena.alloc_with_table(SmallTable::with_mappings(
-            StateId::NONE,
-            &[byte],
-            &[current],
-        ));
+/// Build arena FA for a number of one to `max_width` digits in `base` whose
+/// value is in `range` (inclusive), with or without leading zeros.
+///
+/// A number written with `width` digits is a value padded to that width, so
+/// the FA is the union, over each width, of the fixed-width digit strings
+/// for the part of the range that the width can spell. Without leading
+/// zeros, a width above one spells only values from `radix^(width-1)`.
+fn build_number_range_arena(
+    base: &DigitBase,
+    (min_val, max_val): (u32, u32),
+    max_width: u32,
+    leading_zeros: bool,
+    continuation: StateId,
+    arena: &mut StateArena,
+) -> StateId {
+    let mut any = AnyDigitChains::new(continuation);
+    let mut widths = Vec::with_capacity(max_width as usize);
+    for width in 1..=max_width {
+        let width_min = if leading_zeros || width == 1 {
+            0
+        } else {
+            base.radix.pow(width - 1)
+        };
+        let width_max = base.radix.pow(width) - 1;
+        let (low, high) = (min_val.max(width_min), max_val.min(width_max));
+        if low > high {
+            continue;
+        }
+        let (low, high) = (base.digits(low, width), base.digits(high, width));
+        widths.push(build_digits_range_arena(base, &low, &high, &mut any, arena));
     }
-    current
+    if let [only] = widths[..] {
+        return only;
+    }
+    alloc_state(arena, &[], &widths)
 }
 
-/// Build FA matching any 1-4 hex digit group.
-fn build_any_hex_group_arena(continuation: StateId, arena: &mut StateArena) -> StateId {
-    // Match 1-4 hex digits: [0-9a-fA-F]{1,4}
-    let hex_chars: Vec<u8> = (b'0'..=b'9')
-        .chain(b'a'..=b'f')
-        .chain(b'A'..=b'F')
-        .collect();
+/// Chains that read exactly `n` digits of any value, then continue.
+/// Built on demand and shared between the widths of one number.
+struct AnyDigitChains {
+    chains: [StateId; 5],
+}
 
-    // Build states for 1, 2, 3, 4 digits
-    // Each state should:
-    // 1. Accept hex chars to continue matching more digits
-    // 2. Have epsilon transition to continuation (allowing match to end here)
-
-    // Start with continuation (state after 4th digit)
-    let mut current = continuation;
-
-    // Build from digit 4 back to digit 1
-    // After digit 4: must transition to continuation (no more digits allowed)
-    // After digit 3, 2, 1: can either continue or epsilon to continuation
-
-    for digit_pos in (0..4).rev() {
-        // Create state that accepts any hex char
-        let next_state = arena.alloc();
-
-        // Build table with all hex transitions to current
-        let mut bytes = Vec::new();
-        let mut targets = Vec::new();
-        for &b in &hex_chars {
-            bytes.push(b);
-            targets.push(current);
-        }
-
-        arena[next_state].table = SmallTable::with_mappings(StateId::NONE, &bytes, &targets);
-
-        // For positions 1, 2, 3 (not 0), add epsilon transition to allow match to end
-        // After matching 1-3 digits, we can optionally match more or transition out
-        if digit_pos > 0 {
-            arena[next_state].table.epsilons.push(continuation);
-        }
-
-        current = next_state;
+impl AnyDigitChains {
+    const fn new(continuation: StateId) -> Self {
+        let mut chains = [StateId::NONE; 5];
+        chains[0] = continuation;
+        Self { chains }
     }
 
-    current
+    fn get(&mut self, base: &DigitBase, n: usize, arena: &mut StateArena) -> StateId {
+        if self.chains[n].is_none() {
+            let next = self.get(base, n - 1, arena);
+            let mut mappings = Vec::with_capacity(22);
+            for digit in 0..base.radix {
+                base.map_digit(digit, next, &mut mappings);
+            }
+            self.chains[n] = alloc_state(arena, &mappings, &[]);
+        }
+        self.chains[n]
+    }
+}
+
+/// Build arena FA for the fixed-width digit strings from `low` to `high`
+/// inclusive (equal lengths, most significant digit first).
+fn build_digits_range_arena(
+    base: &DigitBase,
+    low: &[u32],
+    high: &[u32],
+    any: &mut AnyDigitChains,
+    arena: &mut StateArena,
+) -> StateId {
+    let n = low.len();
+    let top = base.radix - 1;
+    if low.iter().all(|&d| d == 0) && high.iter().all(|&d| d == top) {
+        return any.get(base, n, arena);
+    }
+    let (first_low, first_high) = (low[0], high[0]);
+    let mut mappings = Vec::new();
+    if first_low == first_high {
+        let rest = build_digits_range_arena(base, &low[1..], &high[1..], any, arena);
+        base.map_digit(first_low, rest, &mut mappings);
+    } else {
+        let all_top = vec![top; n - 1];
+        let all_zero = vec![0; n - 1];
+        let low_rest = build_digits_range_arena(base, &low[1..], &all_top, any, arena);
+        base.map_digit(first_low, low_rest, &mut mappings);
+        for digit in first_low + 1..first_high {
+            let middle = any.get(base, n - 1, arena);
+            base.map_digit(digit, middle, &mut mappings);
+        }
+        let high_rest = build_digits_range_arena(base, &all_zero, &high[1..], any, arena);
+        base.map_digit(first_high, high_rest, &mut mappings);
+    }
+    alloc_state(arena, &mappings, &[])
 }
 
 #[cfg(test)]
@@ -10221,25 +10283,391 @@ mod cidr_arena_tests {
     }
 
     #[test]
-    fn test_build_any_hex_group_requires_at_least_one_digit() {
-        // The start position consumes a hex digit before reaching the
-        // continuation; only the inner positions hold an epsilon shortcut to
-        // it, so a zero-length group cannot match.
+    fn test_build_hex_group_requires_at_least_one_digit() {
+        // Every width reads at least one hex digit before the continuation,
+        // so a zero-length group cannot match, and none reads more than four.
         let mut arena = StateArena::new();
         let fm = Arc::new(FieldMatcher::with_match_id(1));
         let match_state = arena.alloc();
         arena[match_state].field_transitions.push(fm);
-        let start = build_any_hex_group_arena(match_state, &mut arena);
+        let term = alloc_state(&mut arena, &[(ARENA_VALUE_TERMINATOR, match_state)], &[]);
+        let group = build_hex_group_range_arena(0, 0xffff, term, &mut arena);
+        let start = alloc_state(&mut arena, &[(b'"', group)], &[]);
         arena.precompute_epsilon_closures();
 
         assert!(
-            matches_value(&arena, start, b"1"),
+            matches_value(&arena, start, b"\"1"),
             "one hex digit must match"
         );
         assert!(
-            !matches_value(&arena, start, b""),
+            matches_value(&arena, start, b"\"ffff"),
+            "four hex digits must match"
+        );
+        assert!(
+            !matches_value(&arena, start, b"\""),
             "empty group must not match"
         );
+        assert!(
+            !matches_value(&arena, start, b"\"0ffff"),
+            "five hex digits must not match"
+        );
+    }
+
+    /// Small deterministic generator, so a failure reproduces exactly.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).expect("below n, which is a usize")
+        }
+    }
+
+    fn ipv6_cidr(text: &str) -> (CidrPattern, u128, u128) {
+        let cidr = CidrPattern::parse(text).expect("valid CIDR");
+        let CidrPattern::V6 {
+            network,
+            prefix_len,
+        } = cidr
+        else {
+            panic!("{text} is not IPv6");
+        };
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            u128::MAX << (128 - u32::from(prefix_len))
+        };
+        (cidr, u128::from_be_bytes(network), mask)
+    }
+
+    /// Whether the standard library parses `text` as an address in the range.
+    fn std_in_range(text: &str, network: u128, mask: u128) -> bool {
+        text.parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|addr| u128::from(addr) & mask == network)
+    }
+
+    /// Write `addr` in a random one of its valid forms: each group padded
+    /// with a random number of leading zeros and in random case, a random
+    /// run of zero groups (if any) replaced by `::`, and the last 32 bits
+    /// written as dotted IPv4 half of the time.
+    fn random_form(addr: u128, rng: &mut XorShift) -> String {
+        let bytes = addr.to_be_bytes();
+        let groups: [u16; 8] =
+            std::array::from_fn(|i| u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+        let ipv4_tail = rng.below(2) == 0;
+        let hex_groups = if ipv4_tail { 6 } else { 8 };
+
+        let zero_runs: Vec<(usize, usize)> = (0..hex_groups)
+            .flat_map(|start| {
+                (start + 1..=hex_groups)
+                    .take_while(move |&end| groups[end - 1] == 0)
+                    .map(move |end| (start, end))
+            })
+            .collect();
+        let compress = if zero_runs.is_empty() || rng.below(4) == 0 {
+            None
+        } else {
+            Some(zero_runs[rng.below(zero_runs.len())])
+        };
+
+        let group_text = |group: u16, rng: &mut XorShift| {
+            let digits = format!("{group:x}");
+            let width = digits.len() + rng.below(5 - digits.len());
+            let padded = format!("{group:0width$x}");
+            padded
+                .chars()
+                .map(|c| {
+                    if rng.below(2) == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        };
+
+        let render = |range: std::ops::Range<usize>, rng: &mut XorShift| {
+            range
+                .map(|i| group_text(groups[i], rng))
+                .collect::<Vec<_>>()
+        };
+        let mut parts = match compress {
+            None => render(0..hex_groups, rng).join(":"),
+            Some((start, end)) => format!(
+                "{}::{}",
+                render(0..start, rng).join(":"),
+                render(end..hex_groups, rng).join(":")
+            ),
+        };
+        if ipv4_tail {
+            if !parts.is_empty() && !parts.ends_with(':') {
+                parts.push(':');
+            }
+            let [a, b, c, d] = [bytes[12], bytes[13], bytes[14], bytes[15]];
+            parts.push_str(&format!("{a}.{b}.{c}.{d}"));
+        }
+        parts
+    }
+
+    /// A random address that agrees with `network` on a random number of
+    /// leading bits, with zero groups made likely so `::` gets exercised.
+    fn random_address(network: u128, rng: &mut XorShift) -> u128 {
+        let mut addr = 0u128;
+        for _ in 0..8 {
+            let group = match rng.below(4) {
+                0 | 1 => 0,
+                2 => rng.below(0x10) as u128,
+                _ => rng.below(0x10000) as u128,
+            };
+            addr = (addr << 16) | group;
+        }
+        let keep = rng.below(129);
+        let keep_mask = if keep == 0 {
+            0
+        } else {
+            u128::MAX << (128 - keep)
+        };
+        (network & keep_mask) | (addr & !keep_mask)
+    }
+
+    /// Break a valid form in a random way.
+    fn mangle(text: &str, rng: &mut XorShift) -> String {
+        let mut text = text.to_string();
+        match rng.below(8) {
+            0 => text.push(':'),
+            1 => text.insert(0, ':'),
+            2 => text.push_str(":0"),
+            3 => text.insert_str(0, "0:"),
+            4 => text = text.replacen(':', ":::", 1),
+            5 => text = text.replacen(':', "::", 1),
+            6 => text.push('0'),
+            _ => {
+                let at = rng.below(text.len() + 1);
+                let junk = b"gG.-0F"[rng.below(6)];
+                text.insert(at, junk as char);
+            }
+        }
+        text
+    }
+
+    /// Every textual form of an address that the standard library accepts
+    /// matches exactly when the address is in the range, and no text that it
+    /// rejects matches.
+    // MIRI SKIP RATIONALE: thousands of NFA traversals over several CIDR
+    // automata. Coverage: test_cidr_arena_fa_ipv6_basic and
+    // test_cidr_arena_fa_ipv6_compressed_forms exercise the same builder.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cidr_arena_fa_ipv6_agrees_with_std() {
+        let cidrs = [
+            "2001:db8::/32",
+            "2001:db8::1/128",
+            "::/0",
+            "::/128",
+            "::1/128",
+            "::/60",
+            "2001:db8:abcd:ef01::/60",
+            "fe80::/10",
+            "::ffff:0:0/96",
+            "::ffff:a00:0/104",
+            "64:ff9b::c000:221/120",
+            "1:0:0:0:0:0:0:8/128",
+            "0:0:1::/48",
+            "1:2:3:4:5:6:0:0/112",
+        ];
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for text in cidrs {
+            let (cidr, network, mask) = ipv6_cidr(text);
+            let fm = Arc::new(FieldMatcher::with_match_id(1));
+            let (arena, start) = make_cidr_arena_fa(&cidr, fm);
+            let mut seen_match = false;
+            let mut seen_miss = false;
+            for _ in 0..400 {
+                let addr = random_address(network, &mut rng);
+                let mut form = random_form(addr, &mut rng);
+                if rng.below(3) == 0 {
+                    form = mangle(&form, &mut rng);
+                }
+                let expected = std_in_range(&form, network, mask);
+                seen_match |= expected;
+                seen_miss |= !expected;
+                let quoted = format!("\"{form}\"");
+                assert_eq!(
+                    matches_value(&arena, start, quoted.as_bytes()),
+                    expected,
+                    "{form} against {text}"
+                );
+            }
+            assert!(seen_match, "{text}: no generated form was in range");
+            assert!(
+                seen_miss || mask == 0,
+                "{text}: every generated form matched"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_cidr_arena_fa_ipv6_compressed_forms() {
+        // The forms from issue #286, plus a few more spellings of one address.
+        let (cidr, _, _) = ipv6_cidr("2001:db8::/32");
+        let fm = Arc::new(FieldMatcher::with_match_id(1));
+        let (arena, start) = make_cidr_arena_fa(&cidr, fm);
+        for form in [
+            "2001:db8::1",
+            "2001:0db8:0:0:0:0:0:1",
+            "2001:DB8:0:0:0:0:0:1",
+            "2001:db8:0:0:0:0:0:1",
+            "2001:0DB8:0000:0000:0000:0000:0000:0001",
+            "2001:db8::",
+            "2001:db8::0.0.0.1",
+            "2001:db8:1::1:2:3",
+            "2001:db8:1:2:3:4:5::",
+        ] {
+            let quoted = format!("\"{form}\"");
+            assert!(
+                matches_value(&arena, start, quoted.as_bytes()),
+                "{form} must match 2001:db8::/32"
+            );
+        }
+        for form in [
+            "2001:db9::1",
+            "2001::db8:1",
+            "2001:db8:::1",
+            "2001:db8::1::",
+            "2001:00db8::1",
+            "2001:db8:0:0:0:0:0:0:1",
+            "2001:db8:0:0:0:0:1",
+            ":2001:db8::1",
+            "2001:db8::1:",
+            "2001:db8::256.0.0.1",
+            "2001:db8::01.0.0.1",
+            "2001:db8:0:0:0:0:0:0.0.0.1",
+        ] {
+            let quoted = format!("\"{form}\"");
+            assert!(
+                !matches_value(&arena, start, quoted.as_bytes()),
+                "{form} must not match 2001:db8::/32"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_build_octet_range_accepts_decimal_without_leading_zeros() {
+        // Each range against every string of zero to four characters drawn
+        // from digits that hit the edges of the ranges, plus a non-digit.
+        let alphabet = b"0125689a";
+        for (min, max) in [
+            (0, 0),
+            (0, 255),
+            (7, 7),
+            (10, 99),
+            (8, 200),
+            (128, 191),
+            (255, 255),
+        ] {
+            let mut arena = StateArena::new();
+            let fm = Arc::new(FieldMatcher::with_match_id(1));
+            let match_state = arena.alloc();
+            arena[match_state].field_transitions.push(fm);
+            let term = alloc_state(&mut arena, &[(ARENA_VALUE_TERMINATOR, match_state)], &[]);
+            let octet = build_octet_range_arena_fa(min, max, term, &mut arena);
+            let start = alloc_state(&mut arena, &[(b'"', octet)], &[]);
+            arena.precompute_epsilon_closures();
+
+            let mut candidates: Vec<String> = vec![String::new()];
+            let mut frontier = candidates.clone();
+            for _ in 0..4 {
+                frontier = frontier
+                    .iter()
+                    .flat_map(|prefix| {
+                        alphabet
+                            .iter()
+                            .map(move |&c| format!("{prefix}{}", c as char))
+                    })
+                    .collect();
+                candidates.extend(frontier.iter().cloned());
+            }
+            candidates.extend((0..=255u16).map(|v| v.to_string()));
+            for text in candidates {
+                // The standard library rejects octets with leading zeros.
+                let expected = format!("{text}.0.0.0")
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|addr| (min..=max).contains(&addr.octets()[0]));
+                assert_eq!(
+                    matches_value(&arena, start, format!("\"{text}").as_bytes()),
+                    expected,
+                    "{text:?} against [{min}, {max}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_hex_group_range_accepts_every_spelling() {
+        // Each range against every string of zero to five hex characters
+        // drawn from a small alphabet that covers both cases.
+        let alphabet = b"0179aAfFg";
+        for (min, max) in [
+            (0, 0),
+            (0xdb8, 0xdb8),
+            (0xef00, 0xef0f),
+            (0x10, 0xfff),
+            (0, 0xffff),
+        ] {
+            let mut arena = StateArena::new();
+            let fm = Arc::new(FieldMatcher::with_match_id(1));
+            let match_state = arena.alloc();
+            arena[match_state].field_transitions.push(fm);
+            // A value ends with the terminator, so a prefix of it cannot match.
+            let term = alloc_state(&mut arena, &[(ARENA_VALUE_TERMINATOR, match_state)], &[]);
+            let group = build_hex_group_range_arena(min, max, term, &mut arena);
+            // Traversal starts in a state without epsilons.
+            let start = alloc_state(&mut arena, &[(b'"', group)], &[]);
+            arena.precompute_epsilon_closures();
+
+            let mut candidates: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut frontier = candidates.clone();
+            for _ in 0..5 {
+                frontier = frontier
+                    .iter()
+                    .flat_map(|prefix| {
+                        alphabet.iter().map(move |&c| {
+                            let mut next = prefix.clone();
+                            next.push(c);
+                            next
+                        })
+                    })
+                    .collect();
+                candidates.extend(frontier.iter().cloned());
+            }
+            // Also every spelling of the bounds themselves.
+            for value in [min, max] {
+                for width in format!("{value:x}").len()..=4 {
+                    candidates.push(format!("{value:0width$x}").into_bytes());
+                    candidates.push(format!("{value:0width$X}").into_bytes());
+                }
+            }
+            for text in candidates {
+                let s = std::str::from_utf8(&text).unwrap();
+                let quoted = format!("\"{s}");
+                let expected = (1..=4).contains(&s.len())
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u16::from_str_radix(s, 16).is_ok_and(|v| (min..=max).contains(&v));
+                assert_eq!(
+                    matches_value(&arena, start, quoted.as_bytes()),
+                    expected,
+                    "{s:?} against [{min:#x}, {max:#x}]"
+                );
+            }
+        }
     }
 }
 

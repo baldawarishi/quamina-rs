@@ -1287,6 +1287,98 @@ fn test_cidr_ipv6_partial_range_not_treated_as_full_wildcard() {
     );
 }
 
+/// An event address matches in any textual form that RFC 4291 allows, not
+/// only the fully expanded lowercase one (#286).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cidr_ipv6_event_address_forms() {
+    let q = q!("p1" => r#"{"ip": [{"cidr": "2001:db8::/32"}]}"#);
+    for ip in [
+        "2001:db8::1",
+        "2001:0db8:0:0:0:0:0:1",
+        "2001:DB8:0:0:0:0:0:1",
+        "2001:db8:0:0:0:0:0:1",
+        "2001:db8::",
+        "2001:db8::192.0.2.1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_matches!(q, &event, vec!["p1"], &format!("{ip} is in 2001:db8::/32"));
+    }
+    for ip in [
+        "2001:db9::1",
+        "2001:db8:::1",
+        "2001:db8::1::",
+        "2001:00db8::1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_no_match!(q, &event, &format!("{ip} must not match 2001:db8::/32"));
+    }
+
+    let q = q!("p1" => r#"{"ip": [{"cidr": "::ffff:a00:0/104"}]}"#);
+    assert_matches!(
+        q,
+        r#"{"ip": "::ffff:10.1.2.3"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written with a dotted tail must match"
+    );
+    assert_matches!(
+        q,
+        r#"{"ip": "::FFFF:a01:203"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written in hex must match"
+    );
+    assert_no_match!(
+        q,
+        r#"{"ip": "::ffff:11.1.2.3"}"#,
+        "an IPv4-mapped address outside the range must not match"
+    );
+}
+
+/// An exact value added beside an IPv6 CIDR on the same field matches only
+/// itself. Exact values are inserted into the field's automaton in place,
+/// which is safe only while the path they follow is not shared with other
+/// addresses.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cidr_ipv6_with_exact_value() {
+    for order in [0, 1] {
+        let mut q = Quamina::new();
+        let patterns = [
+            ("range", r#"{"ip": [{"cidr": "2001:db8::/32"}]}"#),
+            ("compressed", r#"{"ip": ["2001:db8::1"]}"#),
+            ("expanded", r#"{"ip": ["2001:db8:0:0:0:0:0:1"]}"#),
+        ];
+        for i in 0..patterns.len() {
+            let (name, pattern) = patterns[(i + order) % patterns.len()];
+            q.add_pattern(name, pattern).unwrap();
+        }
+        assert_matches!(
+            q,
+            r#"{"ip": "2001:db8::1"}"#,
+            vec!["compressed", "range"],
+            &format!("order {order}")
+        );
+        assert_matches!(
+            q,
+            r#"{"ip": "2001:db8:0:0:0:0:0:1"}"#,
+            vec!["expanded", "range"],
+            &format!("order {order}")
+        );
+        assert_matches!(
+            q,
+            r#"{"ip": "2001:db8::2"}"#,
+            vec!["range"],
+            &format!("order {order}")
+        );
+        assert_matches!(
+            q,
+            r#"{"ip": "2001:db8:0:0:0:0:0:2"}"#,
+            vec!["range"],
+            &format!("order {order}")
+        );
+    }
+}
+
 #[test]
 fn test_cidr_ipv6_invalid_formats() {
     let mut q = Quamina::new();
