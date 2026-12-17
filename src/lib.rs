@@ -747,14 +747,15 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
     /// # Errors
     ///
     /// Returns [`QuaminaError::InvalidJson`] when `pattern_json` is not
-    /// syntactically valid JSON, [`QuaminaError::InvalidPattern`] when the JSON
-    /// is well-formed but is not a pattern object (e.g. a leaf is not an array,
-    /// or the pattern uses unsupported syntax), and
-    /// [`QuaminaError::PatternTooComplex`] when the pattern would exceed the
-    /// configured [`PatternLimits`] (depth, field count, state count) or the
-    /// shared arena byte budget. Returns [`QuaminaError::Panicked`] if adding
-    /// panicked; the automaton may then hold part of the pattern until
-    /// [`rebuild`](Self::rebuild).
+    /// syntactically valid JSON, [`QuaminaError::InvalidUtf8`] when a string in
+    /// the pattern escapes half of a UTF-16 surrogate pair on its own,
+    /// [`QuaminaError::InvalidPattern`] when the JSON is well-formed but is not
+    /// a pattern object (e.g. a leaf is not an array, or the pattern uses
+    /// unsupported syntax), and [`QuaminaError::PatternTooComplex`] when the
+    /// pattern would exceed the configured [`PatternLimits`] (depth, field
+    /// count, state count) or the shared arena byte budget. Returns
+    /// [`QuaminaError::Panicked`] if adding panicked; the automaton may then
+    /// hold part of the pattern until [`rebuild`](Self::rebuild).
     pub fn add_pattern(&mut self, x: X, pattern_json: &str) -> Result<(), QuaminaError> {
         // Go's AddPattern recovers from a panic the same way. The add may have
         // stopped part way into the automaton, which only a rebuild reclaims.

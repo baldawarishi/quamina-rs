@@ -238,6 +238,58 @@ const fn has_unicode_escape_at(event: &[u8], index: usize) -> bool {
     index + 5 < event.len() && event[index] == b'\\' && event[index + 1] == b'u'
 }
 
+/// Failure decoding a JSON `\uXXXX` escape sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnicodeEscapeError {
+    /// Fewer than four bytes remained after `\u`.
+    Truncated,
+    /// One of the four bytes after `\u` was not an ASCII hex digit.
+    InvalidHex,
+    /// A UTF-16 surrogate half appeared without a matching partner.
+    UnpairedSurrogate,
+}
+
+/// Decode a `\uXXXX` escape starting at `bytes[*index..]` (right after `\u`)
+/// into a Unicode scalar value. A character past U+FFFF is written as a UTF-16
+/// surrogate pair, a high half then a low half, which combine into one code
+/// point. Either half on its own is no character and has no UTF-8 form, so it
+/// fails with [`UnicodeEscapeError::UnpairedSurrogate`].
+///
+/// On success `*index` sits just past the last hex digit consumed.
+#[inline]
+pub(crate) fn decode_unicode_escape(
+    bytes: &[u8],
+    index: &mut usize,
+) -> Result<char, UnicodeEscapeError> {
+    let code = read_hex_4(bytes, index)?;
+    let decoded = if (0xD800..=0xDBFF).contains(&code) && has_unicode_escape_at(bytes, *index) {
+        *index += 2;
+        let low = read_hex_4(bytes, index)?;
+        (0xDC00..=0xDFFF)
+            .contains(&low)
+            .then(|| 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+    } else {
+        Some(code)
+    };
+    decoded
+        .and_then(char::from_u32)
+        .ok_or(UnicodeEscapeError::UnpairedSurrogate)
+}
+
+/// Read 4 ASCII hex digits starting at `bytes[*index..]`.
+fn read_hex_4(bytes: &[u8], index: &mut usize) -> Result<u32, UnicodeEscapeError> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let &ch = bytes.get(*index).ok_or(UnicodeEscapeError::Truncated)?;
+        let digit = char::from(ch)
+            .to_digit(16)
+            .ok_or(UnicodeEscapeError::InvalidHex)?;
+        value = value * 16 + digit;
+        *index += 1;
+    }
+    Ok(value)
+}
+
 /// Returns the byte one position past `index`, if any.
 #[inline]
 fn peek_next_byte(event: &[u8], index: usize) -> Option<u8> {
@@ -928,47 +980,18 @@ impl<'a> FlattenContext<'a, '_> {
     /// caller's outer `index += 1` advances past it, so don't decrement.
     #[inline]
     fn read_unicode_escape(&mut self, out: &mut Vec<u8>) -> Result<(), FlattenError> {
-        let code = self.read_hex_4()?;
-        let decoded =
-            if (0xD800..=0xDBFF).contains(&code) && has_unicode_escape_at(self.event, self.index) {
-                self.index += 2;
-                let low = self.read_hex_4()?;
-                (0xDC00..=0xDFFF)
-                    .contains(&low)
-                    .then(|| 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
-            } else {
-                Some(code)
-            };
-        let c = decoded
-            .and_then(char::from_u32)
-            .ok_or(FlattenError::Error(QuaminaError::InvalidUtf8))?;
+        let c = decode_unicode_escape(self.event, &mut self.index).map_err(|err| match err {
+            UnicodeEscapeError::Truncated => {
+                FlattenError::Error(self.error("truncated unicode escape"))
+            }
+            UnicodeEscapeError::InvalidHex => {
+                FlattenError::Error(self.error("invalid hex digit in unicode escape"))
+            }
+            UnicodeEscapeError::UnpairedSurrogate => FlattenError::Error(QuaminaError::InvalidUtf8),
+        })?;
         out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         self.index -= 1;
         Ok(())
-    }
-
-    /// Read 4 hex digits for a \uXXXX escape.
-    fn read_hex_4(&mut self) -> Result<u32, FlattenError> {
-        let mut value = 0u32;
-        for _ in 0..4 {
-            if self.index >= self.event.len() {
-                return Err(FlattenError::Error(self.error("truncated unicode escape")));
-            }
-            let ch = self.event[self.index];
-            let digit = match ch {
-                b'0'..=b'9' => ch - b'0',
-                b'a'..=b'f' => ch - b'a' + 10,
-                b'A'..=b'F' => ch - b'A' + 10,
-                _ => {
-                    return Err(FlattenError::Error(
-                        self.error("invalid hex digit in unicode escape"),
-                    ));
-                }
-            };
-            value = value * 16 + u32::from(digit);
-            self.index += 1;
-        }
-        Ok(value)
     }
 
     /// Read a JSON number (RFC 8259). A delimiter must follow it.
@@ -1259,6 +1282,87 @@ mod tests {
                     "{event}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_decode_unicode_escape_errors_and_boundaries() {
+        // Valid BMP boundaries adjacent to surrogates and valid surrogate pair boundaries.
+        for (raw, expected_char, expected_pos) in [
+            (b"0041".as_slice(), 'A', 4),
+            (b"D7FF", '\u{D7FF}', 4),
+            (b"E000", '\u{E000}', 4),
+            (b"D800\\uDC00", '\u{10000}', 10),
+            (b"d83d\\ude00", '😀', 10),
+            (b"DBFF\\uDFFF", '\u{10FFFF}', 10),
+        ] {
+            let mut idx = 0;
+            assert_eq!(decode_unicode_escape(raw, &mut idx), Ok(expected_char));
+            assert_eq!(idx, expected_pos);
+        }
+
+        // Unpaired surrogates return UnpairedSurrogate and do not over-consume trailing bytes.
+        for (raw, expected_pos) in [
+            (b"D800".as_slice(), 4),
+            (b"DBFF", 4),
+            (b"D800abc", 4),
+            (b"D800\\n", 4),
+            (b"DC00", 4),
+            (b"DFFF", 4),
+            (b"DC00\\uD800", 4),
+        ] {
+            let mut idx = 0;
+            assert_eq!(
+                decode_unicode_escape(raw, &mut idx),
+                Err(UnicodeEscapeError::UnpairedSurrogate),
+                "{}",
+                String::from_utf8_lossy(raw),
+            );
+            assert_eq!(idx, expected_pos);
+        }
+
+        // High surrogate followed by a non-low-surrogate \uXXXX escape.
+        for raw in [
+            b"D800\\u0041".as_slice(),
+            b"D800\\uD800",
+            b"D800\\uDBFF",
+            b"D800\\uE000",
+        ] {
+            let mut idx = 0;
+            assert_eq!(
+                decode_unicode_escape(raw, &mut idx),
+                Err(UnicodeEscapeError::UnpairedSurrogate),
+                "{}",
+                String::from_utf8_lossy(raw),
+            );
+        }
+
+        // Truncated and invalid hex escapes.
+        let mut idx = 0;
+        assert_eq!(
+            decode_unicode_escape(b"00", &mut idx),
+            Err(UnicodeEscapeError::Truncated)
+        );
+        let mut idx = 0;
+        assert_eq!(
+            decode_unicode_escape(b"00GG", &mut idx),
+            Err(UnicodeEscapeError::InvalidHex)
+        );
+        let mut idx = 0;
+        assert_eq!(
+            decode_unicode_escape(b"D83D\\u12ZZ", &mut idx),
+            Err(UnicodeEscapeError::InvalidHex)
+        );
+
+        // Flatten maps Truncated and InvalidHex to InvalidJson.
+        let tree = make_tree(&["k"]);
+        for bad in [b"{\"k\": \"\\u00".as_slice(), br#"{"k": "\u00GG"}"#] {
+            let mut state = State::new();
+            assert!(
+                matches!(state.flatten(bad, &tree), Err(QuaminaError::InvalidJson(_))),
+                "{}",
+                String::from_utf8_lossy(bad),
+            );
         }
     }
 
