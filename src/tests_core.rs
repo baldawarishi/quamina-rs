@@ -4798,3 +4798,72 @@ fn test_lone_surrogate_escape_in_a_matched_string_is_rejected() {
         assert_has_match!(q, r#"{"v": "a😀b"}"#, "p");
     }
 }
+
+#[test]
+fn test_lone_surrogate_escape_in_pattern_is_rejected() {
+    // Unpaired UTF-16 surrogates fail in events with InvalidUtf8, so patterns
+    // containing them could never match; add_pattern must reject them the same way.
+    for escaped in [
+        r"\ud800",
+        r"\udbff",
+        r"\ud800abc",
+        r"\ud800\u0041",
+        r"\ud800\n",
+        r"\ud800\ud800",
+        r"\udc00",
+        r"\udfff",
+        r"\udc00\ud800",
+    ] {
+        for pattern in [
+            format!(r#"{{"a":["{escaped}"]}}"#),
+            format!(r#"{{"{escaped}":["x"]}}"#),
+            format!(r#"{{"a":{{"{escaped}":["x"]}}}}"#),
+            format!(r#"{{"a":[{{"prefix":"{escaped}"}}]}}"#),
+            format!(r#"{{"a":[{{"suffix":"{escaped}"}}]}}"#),
+            format!(r#"{{"a":[{{"wildcard":"*{escaped}*"}}]}}"#),
+            format!(r#"{{"a":[{{"shellstyle":"*{escaped}*"}}]}}"#),
+            format!(r#"{{"a":[{{"anything-but":["{escaped}"]}}]}}"#),
+            format!(r#"{{"a":[{{"equals-ignore-case":"{escaped}"}}]}}"#),
+            format!(r#"{{"a":[{{"regexp":"{escaped}"}}]}}"#),
+            format!(r#"{{"a":[{{"cidr":"{escaped}"}}]}}"#),
+        ] {
+            let mut q = Quamina::new();
+            assert!(
+                matches!(q.add_pattern("p", &pattern), Err(QuaminaError::InvalidUtf8)),
+                "expected InvalidUtf8 for pattern {pattern}",
+            );
+            assert!(
+                q.is_empty(),
+                "rejected pattern must not mutate Quamina: {pattern}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_valid_surrogate_pair_in_pattern_matches_event() {
+    let mut q = Quamina::new();
+    q.add_pattern("emoji", r#"{"a": ["\ud83d\ude00"]}"#)
+        .unwrap();
+    q.add_pattern("min", r#"{"b": ["\uD800\uDC00"]}"#).unwrap();
+    q.add_pattern("max", r#"{"c": ["\uDBFF\uDFFF"]}"#).unwrap();
+    q.add_pattern("key", r#"{"\ud83d\ude00": ["ok"]}"#).unwrap();
+    q.add_pattern("prefix", r#"{"p": [{"prefix": "\ud83d\ude00"}]}"#)
+        .unwrap();
+
+    assert_has_match!(q, r#"{"a": "😀"}"#, "emoji");
+    assert_has_match!(q, r#"{"a": "\ud83d\ude00"}"#, "emoji");
+    assert_no_match!(q, r#"{"a": "😁"}"#);
+
+    assert_has_match!(q, "{\"b\": \"\u{10000}\"}", "min");
+    assert_has_match!(q, r#"{"b": "\uD800\uDC00"}"#, "min");
+
+    assert_has_match!(q, "{\"c\": \"\u{10FFFF}\"}", "max");
+    assert_has_match!(q, r#"{"c": "\uDBFF\uDFFF"}"#, "max");
+
+    assert_has_match!(q, r#"{"😀": "ok"}"#, "key");
+    assert_has_match!(q, r#"{"\ud83d\ude00": "ok"}"#, "key");
+
+    assert_has_match!(q, r#"{"p": "😀!"}"#, "prefix");
+    assert_has_match!(q, r#"{"p": "\ud83d\ude00!"}"#, "prefix");
+}
