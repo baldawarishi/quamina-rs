@@ -4141,6 +4141,9 @@ fn make_string_arena_fa_step(val: &[u8], match_state: StateId, arena: &mut State
 #[doc(hidden)]
 pub struct ArenaInsertRollback {
     old_len: usize,
+    /// Capacities of `states` and `meta`. The byte budget counts capacity, so
+    /// an undone insertion that left them grown would fail later ones.
+    old_capacities: (usize, usize),
     touched_state: StateId,
     old_table: SmallTable,
     old_field_transitions: SmallVec<[Arc<FieldMatcher>; 1]>,
@@ -4153,6 +4156,8 @@ impl ArenaInsertRollback {
         touched.table = self.old_table;
         touched.field_transitions = self.old_field_transitions;
         arena.truncate_states(self.old_len);
+        arena.states.shrink_to(self.old_capacities.0);
+        arena.meta.shrink_to(self.old_capacities.1);
     }
 }
 
@@ -4163,6 +4168,7 @@ pub(crate) fn arena_insert_rollback(
 ) -> ArenaInsertRollback {
     ArenaInsertRollback {
         old_len,
+        old_capacities: (arena.states.capacity(), arena.meta.capacity()),
         touched_state,
         old_table: arena[touched_state].table.clone(),
         old_field_transitions: arena[touched_state].field_transitions.clone(),
@@ -4174,14 +4180,24 @@ pub(crate) fn arena_insert_rollback(
 /// This is O(L) per string where L is the string length, avoiding the O(n²) cost
 /// of repeated `merge_arena_nfas` calls. It walks the existing trie, following
 /// existing transitions where they match and creating new states where they diverge.
+///
+/// Other values can reach the first `shared_len` states too: a prefix,
+/// anything-but or regexp automaton leads many values to one state. An edit
+/// there would make those values match `val`'s pattern. The walk copies such a
+/// state and steps to the copy, which only `val`'s own prefix reaches. The
+/// start state needs no copy, because no transition leads back to it.
 pub fn insert_string(
     arena: &mut StateArena,
     start: StateId,
     val: &[u8],
     field_matcher: Arc<FieldMatcher>,
+    shared_len: usize,
 ) -> ArenaInsertRollback {
     let old_len = arena.len();
     let mut current = start;
+    // The first edit is the only one to a state from before this insertion:
+    // from there on, the walk is on states that it made.
+    let mut rollback = None;
 
     for i in 0..=val.len() {
         let byte = if i < val.len() {
@@ -4192,7 +4208,8 @@ pub fn insert_string(
 
         let next = arena[current].table.dstep(byte);
         if next.is_none() {
-            let rollback = arena_insert_rollback(arena, old_len, current);
+            let rollback =
+                rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
 
             // No transition for this byte — create the remaining chain
             let match_state = arena.alloc();
@@ -4218,11 +4235,22 @@ pub fn insert_string(
             return rollback;
         }
         // Transition exists, follow it
-        current = next;
+        if next.index() < shared_len {
+            rollback.get_or_insert_with(|| arena_insert_rollback(arena, old_len, current));
+            let mut table = arena[next].table.clone();
+            // The copy does not loop to itself, so there is nothing to skip.
+            table.accel = None;
+            let copy = arena.alloc_with_table(table);
+            arena[copy].field_transitions = arena[next].field_transitions.clone();
+            arena[current].table.set_transition(byte, copy);
+            current = copy;
+        } else {
+            current = next;
+        }
     }
 
     // Full path already exists — add field transition to the terminal state
-    let rollback = arena_insert_rollback(arena, old_len, current);
+    let rollback = rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
     arena[current].field_transitions.push(field_matcher);
     rollback
 }

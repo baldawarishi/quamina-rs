@@ -412,7 +412,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             None => value,
         };
 
-        // When singleton is active, main_arena and suffix_arena are empty — skip them.
+        // When singleton is active, main_arena, suffix_arena and cidr_arena are empty — skip them.
         if !has_singleton {
             // Traverse main_arena (unified arena for all pattern types)
             if let Some((ref arena, start)) = self.main_arena {
@@ -883,7 +883,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
     /// Collect aggregate arena statistics from all frozen value matchers.
     ///
     /// Ensures the frozen snapshot is up-to-date, then walks the frozen tree
-    /// summing stats from every arena (main + suffix + multi-condition).
+    /// summing stats from every arena (main + suffix + CIDR + multi-condition).
     pub fn arena_stats(&self) -> ArenaStats {
         self.ensure_frozen();
         let root = self.root.load();

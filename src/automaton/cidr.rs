@@ -57,7 +57,7 @@ impl CanonicalIp {
 ///
 /// An address is any text the standard library parses: for IPv4, dotted
 /// decimal without leading zeros; for IPv6, every form RFC 4291 section 2.2
-/// allows. A value with JSON escapes is not decoded, so it is not an address.
+/// allows. The flattener has already decoded any JSON escapes.
 pub fn canonical_ip(value: &[u8]) -> Option<CanonicalIp> {
     let text = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     let text = std::str::from_utf8(text).ok()?;
@@ -210,7 +210,6 @@ mod tests {
             "\"hello\"",
             "\"\"",
             "2001:db8::1",
-            "\"2001:db8::\\u0031\"",
             "\"fe80::1%eth0\"",
         ] {
             assert!(canonical_ip(not_ip.as_bytes()).is_none(), "{not_ip}");

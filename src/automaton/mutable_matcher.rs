@@ -282,6 +282,10 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     pub(crate) arena_bufs: RefCell<ArenaNfaBuffers>,
     /// Unified arena-based FA for all pattern types
     pub(crate) main_arena: RefCell<Option<(StateArena, StateId)>>,
+    /// How many of the first states of main_arena more than one value may
+    /// reach. A merge can share any state, so it sets this to the arena
+    /// length. [`insert_string`] copies these states and does not edit them.
+    main_arena_shared_len: Cell<usize>,
     /// Whether main_arena contains NFA states (epsilon transitions or spinout states).
     /// When false, the fast traverse_arena_dfa path can be used instead of traverse_arena_nfa.
     pub(crate) main_arena_is_nfa: RefCell<bool>,
@@ -320,6 +324,7 @@ struct DirectMainArenaInsert<X: Clone + Eq + std::hash::Hash> {
     singleton_transition: Option<Rc<MutableFieldMatcher<X>>>,
     transition_keys: Option<FxHashSet<*const FieldMatcher>>,
     main_arena_is_nfa: bool,
+    main_arena_shared_len: usize,
 }
 
 impl<X: Clone + Eq + std::hash::Hash> Default for MutableValueMatcher<X> {
@@ -339,6 +344,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             multi_condition_nfas: RefCell::new(Vec::new()),
             arena_bufs: RefCell::new(ArenaNfaBuffers::new()),
             main_arena: RefCell::new(None),
+            main_arena_shared_len: Cell::new(0),
             main_arena_is_nfa: RefCell::new(false),
             suffix_arena: RefCell::new(None),
             cidr_arena: RefCell::new(None),
@@ -421,6 +427,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             singleton_transition,
             transition_keys,
             main_arena_is_nfa: *self.main_arena_is_nfa.borrow(),
+            main_arena_shared_len: self.main_arena_shared_len.get(),
         }
     }
 
@@ -437,6 +444,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             singleton_transition,
             transition_keys,
             main_arena_is_nfa,
+            main_arena_shared_len,
         } = snapshot;
 
         {
@@ -457,6 +465,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             *self.singleton_transition.borrow_mut() = singleton_transition;
         }
         *self.main_arena_is_nfa.borrow_mut() = main_arena_is_nfa;
+        self.main_arena_shared_len.set(main_arena_shared_len);
 
         if let Some(old_keys) = transition_keys {
             self.transition_map
@@ -516,13 +525,16 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                         *existing_start = old_start;
                         return Err(err);
                     }
+                    self.main_arena_shared_len.set(compacted.len());
                     *existing_arena = compacted;
                     *existing_start = compacted_start;
                     return Ok(());
                 }
             }
+            self.main_arena_shared_len.set(existing_arena.len());
             *existing_start = merged_start;
         } else {
+            self.main_arena_shared_len.set(new_arena.len());
             *main = Some((new_arena, new_start));
         }
         Ok(())
@@ -567,10 +579,15 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         singleton: TakenSingleton<X>,
         budget: usize,
     ) -> Result<(), crate::QuaminaError> {
+        let is_first = self.main_arena.borrow().is_none();
         let result = self.merge_into_main_arena(singleton.arena.clone(), singleton.start, budget);
         if let Err(err) = result {
             self.restore_singleton(singleton);
             return Err(err);
+        }
+        if is_first {
+            // The arena is one chain for one string, so no state is shared.
+            self.main_arena_shared_len.set(0);
         }
         Ok(())
     }
@@ -579,7 +596,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
     ///
     /// This is the single entry point for all non-string pattern types
     /// (prefix, shellstyle, wildcard, anything-but, monocase, regexp,
-    /// numeric-range, CIDR). It:
+    /// numeric-range). It:
     ///   1. Consumes the singleton (if any) into an arena
     ///   2. Merges the singleton arena with the new arena
     ///   3. Merges the result into main_arena (with budget check)
@@ -751,6 +768,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                     *start,
                     val,
                     registered.next_arc.clone(),
+                    self.main_arena_shared_len.get(),
                 ));
             }
         }
@@ -816,7 +834,13 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let insert_rollback = {
             let mut main = self.main_arena.borrow_mut();
             let (arena, start) = main.as_mut().unwrap();
-            insert_string(arena, *start, val, registered.next_arc.clone())
+            insert_string(
+                arena,
+                *start,
+                val,
+                registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
+            )
         };
         if let Err(err) = self.check_main_arena_budget(budget) {
             self.rollback_direct_main_arena_insert(
@@ -868,12 +892,14 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                 *start,
                 val,
                 registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
             ));
             insert_rollbacks.push(insert_string(
                 arena,
                 *start,
                 &q_num,
                 registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
             ));
         }
         if let Err(err) = self.check_main_arena_budget(budget) {
@@ -1250,7 +1276,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let mut result = Vec::new();
 
         // Singleton coexisting with multi-condition NFAs — emit the singleton
-        // transition here, but skip main/suffix arenas (which are empty in that mode).
+        // transition here, but skip main/suffix arenas and the CIDR trie (all empty in that mode).
         let has_singleton = if let Some(ref singleton_val) = *self.singleton_match.borrow() {
             if singleton_val == value
                 && let Some(ref trans) = *self.singleton_transition.borrow()
@@ -2338,9 +2364,7 @@ mod tests {
         assert!(!results.is_empty());
     }
 
-    // MIRI SKIP RATIONALE: CIDR /24 pattern construction + 4 IP traversals takes ~46s under
-    // Miri. Coverage: test_cidr_arena_fa_ipv4_exact and test_cidr_arena_fa_ipv4_range
-    // exercise the same arena CIDR construction/matching at the arena level.
+    // MIRI SKIP RATIONALE: the unit tests in the cidr module build and walk the same trie.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_arena_migration_cidr_v4() {
@@ -4344,6 +4368,97 @@ mod tests {
                 .is_empty(),
             "rejected numeric exact pattern must not become visible"
         );
+    }
+
+    /// The matchers that `value` reaches, as positions in `known`.
+    fn reached(
+        vm: &MutableValueMatcher<String>,
+        known: &[&Rc<MutableFieldMatcher<String>>],
+        value: &[u8],
+    ) -> Vec<usize> {
+        let found = vm.transition_on(&qv(value), false, &mut NfaBuffers::new());
+        let mut found: Vec<usize> = found
+            .iter()
+            .map(|fm| known.iter().position(|k| Rc::ptr_eq(k, fm)).unwrap())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    fn cidr(text: &str) -> Matcher {
+        Matcher::Cidr(crate::json::CidrPattern::parse(text).unwrap())
+    }
+
+    #[test]
+    fn test_failed_first_cidr_restores_singleton() {
+        let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
+        let exact = vm
+            .add_transition(&Matcher::Exact("\"10.0.0.1\"".to_string()), 0)
+            .unwrap();
+        // Room for the exact value's short chain, not for a /128 trie.
+        assert!(vm.add_transition(&cidr("::1/128"), 4_000).is_err());
+        assert!(vm.cidr_arena.borrow().is_none());
+        assert!(vm.main_arena.borrow().is_none());
+        assert!(vm.singleton_match.borrow().is_some());
+        assert!(vm.transition_map.borrow().is_empty());
+        assert_eq!(reached(&vm, &[&exact], b"10.0.0.1"), [0usize]);
+        assert!(reached(&vm, &[&exact], b"::1").is_empty());
+    }
+
+    #[test]
+    fn test_failed_cidr_insert_leaves_room_for_later_ones() {
+        let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
+        let first = vm.add_transition(&cidr("10.0.0.0/8"), 0).unwrap();
+        let size = || {
+            let trie = vm.cidr_arena.borrow();
+            let (arena, _) = trie.as_ref().unwrap();
+            (arena.len(), arena.estimated_byte_size())
+        };
+        let before = size();
+        assert!(vm.add_transition(&cidr("::1/128"), before.1).is_err());
+        assert_eq!(size(), before, "a failed add must give its memory back");
+        assert_eq!(vm.transition_map.borrow().len(), 1);
+        assert_eq!(reached(&vm, &[&first], b"10.0.0.1"), [0usize]);
+        assert!(reached(&vm, &[&first], b"::1").is_empty());
+
+        let second = vm.add_transition(&cidr("::1/128"), 0).unwrap();
+        assert_eq!(reached(&vm, &[&first, &second], b"::1"), [1usize]);
+    }
+
+    #[test]
+    fn test_failed_exact_insert_after_merge_keeps_matches() {
+        let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
+        let but = vm
+            .add_transition(&Matcher::AnythingBut(vec!["a".to_string()]), 0)
+            .unwrap();
+        let states = || vm.main_arena.borrow().as_ref().unwrap().0.len();
+        let before = states();
+        let long = Matcher::Exact(format!("\"b{}\"", "c".repeat(200)));
+        assert!(vm.add_transition(&long, 10_000).is_err());
+        assert_eq!(states(), before);
+        assert_eq!(reached(&vm, &[&but], b"b"), [0usize]);
+        assert!(reached(&vm, &[&but], b"a").is_empty());
+
+        let exact = vm
+            .add_transition(&Matcher::Exact("\"b\"".to_string()), 0)
+            .unwrap();
+        assert_eq!(reached(&vm, &[&but, &exact], b"b"), [0usize, 1]);
+        assert_eq!(reached(&vm, &[&but, &exact], b"c"), [0usize]);
+    }
+
+    /// With only exact values nothing is shared, so an insert along an
+    /// existing path makes no states.
+    #[test]
+    fn test_exact_values_alone_are_not_copied() {
+        let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
+        let exact = |s: &str| Matcher::Exact(format!("\"{s}\""));
+        vm.add_transition(&exact("ab"), 0).unwrap();
+        vm.add_transition(&exact("abc"), 0).unwrap();
+        let states = || vm.main_arena.borrow().as_ref().unwrap().0.len();
+        let before = states();
+        vm.add_transition(&exact("ab"), 0).unwrap();
+        vm.add_transition(&exact("abc"), 0).unwrap();
+        assert_eq!(states(), before);
     }
 
     // MIRI SKIP RATIONALE: The 256-byte suffix proves suffix-arena truncation in

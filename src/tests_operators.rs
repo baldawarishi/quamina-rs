@@ -1092,7 +1092,7 @@ fn test_cidr_ipv4_basic() {
     assert_no_match!(q, r#"{"sourceIP": "10.0.1.1"}"#, "10.0.1.1 NOT in /24");
 }
 
-// MIRI SKIP RATIONALE: Even a single CIDR /8 pattern + match takes ~160s under Miri.
+// MIRI SKIP RATIONALE: the unit tests in the cidr module build and walk the same trie.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_cidr_miri_lightweight() {
@@ -1169,8 +1169,7 @@ fn test_cidr_ipv4_prefix_mask_boundary() {
     );
 }
 
-// MIRI SKIP RATIONALE: Each CIDR pattern builds a large automaton; 3 patterns takes ~135s
-// under Miri. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
+// MIRI SKIP RATIONALE: many full matches. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
 // arithmetic with a /32 (single IP) which is fast under Miri.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -3863,8 +3862,7 @@ fn test_cidr_ipv6_shorthand() {
     );
 }
 
-// MIRI SKIP RATIONALE: CIDR pattern construction + matching against non-IP values takes ~151s
-// under Miri. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
+// MIRI SKIP RATIONALE: many full matches. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
 // rejection logic using the cidr_invalid_patterns path which avoids full automaton traversal.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -5246,7 +5244,7 @@ mod cidr_oracle {
         text
     }
 
-    // MIRI SKIP RATIONALE: thousands of events against 14 CIDRs. Coverage:
+    // MIRI SKIP RATIONALE: thousands of events against many CIDRs. Coverage:
     // the cidr module's unit tests walk the same trie and canonical form.
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -5318,5 +5316,127 @@ mod cidr_oracle {
             actual.sort_unstable();
             assert_eq!(actual, expected, "{form}");
         }
+    }
+}
+
+/// An exact value is inserted into its field's automaton in place. Where the
+/// other operators on the field lead many values to one state, the insert must
+/// not touch the matches of those other values.
+mod exact_beside_shared_states {
+    use rustc_hash::FxHashMap;
+
+    use crate::{MatcherBuildMode, Quamina};
+
+    const OPERATORS: [&str; 10] = [
+        r#"{"anything-but": ["10.0.0.1"]}"#,
+        r#"{"prefix": "10.0."}"#,
+        r#"{"suffix": ".2"}"#,
+        r#"{"equals-ignore-case": "10.0.0.a"}"#,
+        r#"{"regexp": "10~.0~.0~.[0-9a]"}"#,
+        r#"{"wildcard": "10.*.2"}"#,
+        r#"{"shellstyle": "10.0*"}"#,
+        r#"{"numeric": [">", 0, "<", 10]}"#,
+        r#"{"anything-but": [7]}"#,
+        r#"{"cidr": "10.0.0.0/8"}"#,
+    ];
+    const EXACTS: [&str; 5] = [
+        r#""10.0.0.2""#,
+        r#""10.0.0.a""#,
+        r#""10.0.0.2", "10.0.0.3""#,
+        "5",
+        r#""10.0.""#,
+    ];
+    const EVENTS: [&str; 13] = [
+        r#""10.0.0.1""#,
+        r#""10.0.0.2""#,
+        r#""10.0.0.3""#,
+        r#""10.0.0.5""#,
+        r#""10.0.0.a""#,
+        r#""10.0.0.A""#,
+        r#""10.0.""#,
+        r#""10.9.0.2""#,
+        r#""11.0.0.2""#,
+        r#""""#,
+        "5",
+        "6",
+        "7",
+    ];
+
+    fn matches(patterns: &[String], mode: MatcherBuildMode) -> Vec<Vec<usize>> {
+        let mut q = Quamina::<usize>::new();
+        q.set_matcher_build_mode(mode);
+        for (i, pattern) in patterns.iter().enumerate() {
+            q.add_pattern(i, pattern).unwrap();
+        }
+        EVENTS
+            .iter()
+            .map(|value| {
+                let event = format!(r#"{{"x": {value}}}"#);
+                let mut found = q.matches_for_event(event.as_bytes()).unwrap();
+                found.sort_unstable();
+                found
+            })
+            .collect()
+    }
+
+    /// Together, patterns match what each one matches alone. `alone` keeps
+    /// the single-pattern answers from one call to the next.
+    fn check(
+        values: &[&str],
+        mode: MatcherBuildMode,
+        alone: &mut FxHashMap<String, Vec<Vec<usize>>>,
+    ) {
+        let patterns: Vec<String> = values
+            .iter()
+            .map(|value| format!(r#"{{"x": [{value}]}}"#))
+            .collect();
+        let mut expected = vec![Vec::new(); EVENTS.len()];
+        for (i, pattern) in patterns.iter().enumerate() {
+            let found = alone
+                .entry(pattern.clone())
+                .or_insert_with(|| matches(std::slice::from_ref(pattern), mode));
+            for (all, found) in expected.iter_mut().zip(found) {
+                all.extend(found.iter().map(|_| i));
+            }
+        }
+        let actual = matches(&patterns, mode);
+        for ((value, actual), expected) in EVENTS.iter().zip(actual).zip(expected) {
+            assert_eq!(actual, expected, "event {value} against {patterns:?}");
+        }
+    }
+
+    #[test]
+    fn test_exact_after_anything_but_matches_only_itself() {
+        check(
+            &[OPERATORS[0], EXACTS[0]],
+            MatcherBuildMode::BuiltForComfort,
+            &mut FxHashMap::default(),
+        );
+    }
+
+    fn check_two_operators_in_each_order(mode: MatcherBuildMode) {
+        let mut alone = FxHashMap::default();
+        for a in OPERATORS {
+            for b in OPERATORS {
+                for exact in EXACTS {
+                    check(&[a, b, exact], mode, &mut alone);
+                    check(&[a, exact, b], mode, &mut alone);
+                    check(&[exact, a, b], mode, &mut alone);
+                    check(&[a, exact, b, EXACTS[1], EXACTS[2]], mode, &mut alone);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_exact_beside_two_operators_built_for_comfort() {
+        check_two_operators_in_each_order(MatcherBuildMode::BuiltForComfort);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_exact_beside_two_operators_built_for_speed() {
+        check_two_operators_in_each_order(MatcherBuildMode::BuiltForSpeed);
     }
 }
