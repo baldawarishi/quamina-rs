@@ -201,7 +201,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Install cargo-audit
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-audit
       - name: Security audit
