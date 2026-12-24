@@ -820,10 +820,34 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         x: X,
         pattern_fields: &[(String, Vec<crate::json::Matcher>)],
     ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_within(x, pattern_fields, self.arena_byte_budget)
+    }
+
+    /// Add a pattern that a matcher with the same limits already accepted.
+    ///
+    /// The byte budget counts the capacity of the arena buffers, which depends
+    /// on the order they grew in. A replay grows them in another order, so it
+    /// can pass the budget with patterns that fitted before. Such a pattern
+    /// stays: losing it would be worse than a buffer that is a little larger.
+    /// The first try keeps to the budget because that is also what compacts an
+    /// arena.
+    pub(crate) fn replay_pattern(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+    ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_within(x.clone(), pattern_fields, self.arena_byte_budget)
+            .or_else(|_| self.add_pattern_within(x, pattern_fields, 0))
+    }
+
+    fn add_pattern_within(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+        budget: usize,
+    ) -> Result<(), crate::QuaminaError> {
         // Acquire build lock
         let build_state = self.build_lock.lock();
-
-        let budget = self.arena_byte_budget;
 
         // Sort fields lexically by path (like Go)
         let mut sorted_fields: Vec<_> = pattern_fields.to_vec();

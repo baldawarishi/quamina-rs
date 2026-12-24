@@ -17,6 +17,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - `[">", 0, "<", 100]` does not match `0`. Some ranges with `>` matched the lower bound (#285)
 - An IPv6 `cidr` pattern matches every form of an address: `2001:db8::1`, `2001:0db8:0:0:0:0:0:1`, `2001:DB8:0:0:0:0:0:1`, and a dotted IPv4 tail like `::ffff:10.1.2.3`. Before, an address with `::` or a dotted tail never matched, and the groups that the prefix fixes had to be lowercase without leading zeros (#286)
 - An exact value does not match other values when its field also has an `anything-but`, `prefix`, `numeric`, `equals-ignore-case` or `regexp` pattern. Before, if you added `{"x": [{"anything-but": ["a"]}]}` and then `{"x": ["b"]}`, the second pattern also matched `"c"`
+- `rebuild` and `clone` do not panic when `arena_byte_budget` is small. A pattern that `add_pattern` accepted could go over the budget when they added it again
 
 ## [0.8.1] — 2026-12-05
 

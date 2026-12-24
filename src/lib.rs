@@ -876,7 +876,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             automaton
-                .add_pattern(id.clone(), &pattern_fields)
+                .replay_pattern(id.clone(), &pattern_fields)
                 .expect("pre-validated pattern should not fail on rebuild");
         }
 

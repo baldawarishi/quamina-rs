@@ -5440,3 +5440,50 @@ mod exact_beside_shared_states {
         check_two_operators_in_each_order(MatcherBuildMode::BuiltForSpeed);
     }
 }
+
+/// The byte budget counts buffer capacity, which depends on the order of the
+/// adds. A rebuild adds in another order and must keep every accepted pattern.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_rebuild_and_clone_keep_accepted_patterns_under_small_budgets() {
+    let cases: [&[&str]; 3] = [
+        &[r#"["a", 5.02]"#, r#"["ab"]"#, r#"["a"]"#],
+        &[
+            r#"["31.255.255.2aBA"]"#,
+            r#"[{"prefix": "a"}, "31.a55.255.255"]"#,
+            r#"["a"]"#,
+        ],
+        &[
+            r#"[{"cidr": "252.179.5.255/24"}]"#,
+            r#"["252.179.5.1"]"#,
+            r#"["a"]"#,
+        ],
+    ];
+    let events = [r#"{"x": "a"}"#, r#"{"x": "ab"}"#, r#"{"x": "252.179.5.1"}"#];
+    let found = |q: &Quamina<usize>| {
+        events.map(|event| {
+            let mut ids = q.matches_for_event(event.as_bytes()).unwrap();
+            ids.sort_unstable();
+            ids
+        })
+    };
+    for budget in (1_000..6_000).step_by(16) {
+        for values in cases {
+            let mut q = QuaminaBuilder::<usize>::new()
+                .with_arena_byte_budget(budget)
+                .build()
+                .unwrap();
+            for (id, value) in values.iter().enumerate() {
+                // Some do not fit; only the accepted ones matter here.
+                let _ = q.add_pattern(id, &format!(r#"{{"x": {value}}}"#));
+            }
+            // A delete makes the rebuild replay the patterns.
+            let _ = q.add_pattern(9, r#"{"y": [1]}"#);
+            q.delete_patterns(&9).unwrap();
+            let before = found(&q);
+            assert_eq!(found(&q.clone()), before, "clone, budget {budget}");
+            q.rebuild();
+            assert_eq!(found(&q), before, "rebuild, budget {budget}");
+        }
+    }
+}
