@@ -31,6 +31,7 @@ use super::arena::{
     make_string_arena_fa, traverse_arena_dfa, traverse_arena_dfa_backward, traverse_arena_nfa,
     traverse_lazy_dfa,
 };
+use super::cidr::CidrTrie;
 use super::mutable_matcher::{
     EventField, EventFieldRef, MultiConditionNfa, MutableFieldMatcher, MutableValueMatcher,
     traverse_lookaround_arena,
@@ -329,6 +330,7 @@ pub struct FrozenValueMatcher<X: Clone + Eq + Hash> {
     lazy_dfa: Option<Box<Mutex<LazyDfa>>>,
     /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
     suffix_arena: Option<(StateArena, StateId)>,
+    cidr_trie: CidrTrie,
 }
 
 // SAFETY: All fields are Send+Sync when X is, except `multi_condition_nfas` which contains
@@ -351,6 +353,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             main_arena_is_nfa: false,
             lazy_dfa: None,
             suffix_arena: None,
+            cidr_trie: CidrTrie::default(),
         }
     }
 
@@ -407,7 +410,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             None => value,
         };
 
-        // When singleton is active, main_arena and suffix_arena are empty — skip them.
+        // When singleton is active, the arenas are empty — skip them.
         if !has_singleton {
             // Traverse main_arena (unified arena for all pattern types)
             if let Some((ref arena, start)) = self.main_arena {
@@ -458,6 +461,15 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
                     if let Some(frozen_fm) = self.transition_map.get(&ptr) {
                         result.push(frozen_fm.clone());
                     }
+                }
+            }
+
+            bufs.arena_bufs.transitions.clear();
+            self.cidr_trie
+                .collect_transitions(value_to_match, &mut bufs.arena_bufs.transitions);
+            for &ptr in &bufs.arena_bufs.transitions {
+                if let Some(frozen_fm) = self.transition_map.get(&ptr) {
+                    result.push(frozen_fm.clone());
                 }
             }
         }
@@ -685,6 +697,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             if let Some((ref arena, _)) = vm.suffix_arena {
                 arena.accumulate_matcher_stats(&mut stats);
             }
+            vm.cidr_trie.arena().accumulate_matcher_stats(&mut stats);
             for mc in &vm.multi_condition_nfas {
                 mc.primary_arena.accumulate_matcher_stats(&mut stats);
                 for cond in &mc.conditions {
@@ -792,10 +805,32 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         x: X,
         pattern_fields: &[(String, Vec<crate::json::Matcher>)],
     ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_within(x, pattern_fields, self.arena_byte_budget)
+    }
+
+    /// Add a pattern that a matcher with the same limits accepted before.
+    ///
+    /// The byte budget counts buffer capacity, which depends on the order of
+    /// the adds. Thus an accepted pattern can go over the budget here. In that
+    /// case, this function adds it without a budget. The first attempt uses the
+    /// budget because that limit also causes compaction.
+    pub(crate) fn replay_pattern(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+    ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_within(x.clone(), pattern_fields, self.arena_byte_budget)
+            .or_else(|_| self.add_pattern_within(x, pattern_fields, 0))
+    }
+
+    fn add_pattern_within(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+        budget: usize,
+    ) -> Result<(), crate::QuaminaError> {
         // Acquire build lock
         let build_state = self.build_lock.lock();
-
-        let budget = self.arena_byte_budget;
 
         // Sort fields lexically by path (like Go)
         let mut sorted_fields: Vec<_> = pattern_fields.to_vec();
@@ -855,7 +890,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
     /// Collect aggregate arena statistics from all frozen value matchers.
     ///
     /// Ensures the frozen snapshot is up-to-date, then walks the frozen tree
-    /// summing stats from every arena (main + suffix + multi-condition).
+    /// summing stats from every arena (main + suffix + CIDR + multi-condition).
     pub fn arena_stats(&self) -> ArenaStats {
         self.ensure_frozen();
         let root = self.root.load();
@@ -903,6 +938,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         if let Some((ref arena, _)) = vm.suffix_arena {
             stats.add(&arena.stats());
         }
+        stats.add(&vm.cidr_trie.arena().stats());
         for mc in &vm.multi_condition_nfas {
             stats.add(&mc.primary_arena.stats());
             for cond in &mc.conditions {
@@ -1092,6 +1128,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             main_arena_is_nfa,
             lazy_dfa,
             suffix_arena,
+            cidr_trie: mutable.cidr_trie.borrow().to_frozen(),
         }
     }
 

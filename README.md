@@ -207,6 +207,8 @@ Match IPv4 or IPv6 addresses with Classless Inter-Domain Routing (CIDR) notation
 {"ip": [{"cidr": "2001:db8::/32"}]}
 ```
 
+An event address can have any valid form. For example, `2001:db8::1`, `2001:0DB8:0:0:0:0:0:1` and `2001:db8::192.0.2.1` are all in `2001:db8::/32`. An IPv4 address must not have leading zeros. An IPv6 address does not match an IPv4 range: `::ffff:10.0.0.1` is not in `10.0.0.0/8`.
+
 #### Regular expressions
 
 Match strings with I-Regexp syntax from RFC 9485:

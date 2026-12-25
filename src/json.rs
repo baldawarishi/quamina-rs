@@ -58,7 +58,7 @@ pub struct NumericComparison {
     pub upper: Option<(bool, f64)>, // (inclusive, value)
 }
 
-/// Parsed CIDR notation for IP matching
+/// Parsed CIDR notation for IP matching. The host bits of `network` are zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CidrPattern {
     V4 { network: [u8; 4], prefix_len: u8 },

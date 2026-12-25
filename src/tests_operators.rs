@@ -1092,7 +1092,7 @@ fn test_cidr_ipv4_basic() {
     assert_no_match!(q, r#"{"sourceIP": "10.0.1.1"}"#, "10.0.1.1 NOT in /24");
 }
 
-// MIRI SKIP RATIONALE: Even a single CIDR /8 pattern + match takes ~160s under Miri.
+// MIRI SKIP RATIONALE: the unit tests in the cidr module build and walk the same trie.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_cidr_miri_lightweight() {
@@ -1169,8 +1169,7 @@ fn test_cidr_ipv4_prefix_mask_boundary() {
     );
 }
 
-// MIRI SKIP RATIONALE: Each CIDR pattern builds a large automaton; 3 patterns takes ~135s
-// under Miri. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
+// MIRI SKIP RATIONALE: many matches. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
 // arithmetic with a /32 (single IP) which is fast under Miri.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -1284,6 +1283,52 @@ fn test_cidr_ipv6_partial_range_not_treated_as_full_wildcard() {
         q,
         r#"{"ip": "0:0:0:ff:0:0:0:0"}"#,
         "0x00ff is outside /60 [0,15]"
+    );
+}
+
+/// Each valid form of an event address matches (#286).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cidr_ipv6_event_address_forms() {
+    let q = q!("p1" => r#"{"ip": [{"cidr": "2001:db8::/32"}]}"#);
+    for ip in [
+        "2001:db8::1",
+        "2001:0db8:0:0:0:0:0:1",
+        "2001:DB8:0:0:0:0:0:1",
+        "2001:db8:0:0:0:0:0:1",
+        "2001:db8::",
+        "2001:db8::192.0.2.1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_matches!(q, &event, vec!["p1"], &format!("{ip} is in 2001:db8::/32"));
+    }
+    for ip in [
+        "2001:db9::1",
+        "2001:db8:::1",
+        "2001:db8::1::",
+        "2001:00db8::1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_no_match!(q, &event, &format!("{ip} must not match 2001:db8::/32"));
+    }
+
+    let q = q!("p1" => r#"{"ip": [{"cidr": "::ffff:a00:0/104"}]}"#);
+    assert_matches!(
+        q,
+        r#"{"ip": "::ffff:10.1.2.3"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written with a dotted tail must match"
+    );
+    assert_matches!(
+        q,
+        r#"{"ip": "::FFFF:a01:203"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written in hex must match"
+    );
+    assert_no_match!(
+        q,
+        r#"{"ip": "::ffff:11.1.2.3"}"#,
+        "an IPv4-mapped address outside the range must not match"
     );
 }
 
@@ -3771,8 +3816,7 @@ fn test_cidr_ipv6_shorthand() {
     );
 }
 
-// MIRI SKIP RATIONALE: CIDR pattern construction + matching against non-IP values takes ~151s
-// under Miri. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
+// MIRI SKIP RATIONALE: many full matches. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
 // rejection logic using the cidr_invalid_patterns path which avoids full automaton traversal.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -5002,4 +5046,172 @@ fn test_re2_exhaustive_fullmatch_sample() {
 #[ignore]
 fn test_re2_exhaustive_fullmatch_stress() {
     assert_re2_fullmatch_agrees(1);
+}
+
+/// An exact value matches only itself, although the other operators on the field
+/// lead many values to one state.
+mod exact_beside_shared_states {
+    use rustc_hash::FxHashMap;
+
+    use crate::{MatcherBuildMode, Quamina};
+
+    const OPERATORS: [&str; 10] = [
+        r#"{"anything-but": ["10.0.0.1"]}"#,
+        r#"{"prefix": "10.0."}"#,
+        r#"{"suffix": ".2"}"#,
+        r#"{"equals-ignore-case": "10.0.0.a"}"#,
+        r#"{"regexp": "10~.0~.0~.[0-9a]"}"#,
+        r#"{"wildcard": "10.*.2"}"#,
+        r#"{"shellstyle": "10.0*"}"#,
+        r#"{"numeric": [">", 0, "<", 10]}"#,
+        r#"{"anything-but": [7]}"#,
+        r#"{"cidr": "10.0.0.0/8"}"#,
+    ];
+    const EXACTS: [&str; 5] = [
+        r#""10.0.0.2""#,
+        r#""10.0.0.a""#,
+        r#""10.0.0.2", "10.0.0.3""#,
+        "5",
+        r#""10.0.""#,
+    ];
+    const EVENTS: [&str; 13] = [
+        r#""10.0.0.1""#,
+        r#""10.0.0.2""#,
+        r#""10.0.0.3""#,
+        r#""10.0.0.5""#,
+        r#""10.0.0.a""#,
+        r#""10.0.0.A""#,
+        r#""10.0.""#,
+        r#""10.9.0.2""#,
+        r#""11.0.0.2""#,
+        r#""""#,
+        "5",
+        "6",
+        "7",
+    ];
+
+    fn matches(patterns: &[String], mode: MatcherBuildMode) -> Vec<Vec<usize>> {
+        let mut q = Quamina::<usize>::new();
+        q.set_matcher_build_mode(mode);
+        for (i, pattern) in patterns.iter().enumerate() {
+            q.add_pattern(i, pattern).unwrap();
+        }
+        EVENTS
+            .iter()
+            .map(|value| {
+                let event = format!(r#"{{"x": {value}}}"#);
+                let mut found = q.matches_for_event(event.as_bytes()).unwrap();
+                found.sort_unstable();
+                found
+            })
+            .collect()
+    }
+
+    /// Patterns together match what each one matches alone. `alone` caches the
+    /// matches of each single pattern.
+    fn check(
+        values: &[&str],
+        mode: MatcherBuildMode,
+        alone: &mut FxHashMap<String, Vec<Vec<usize>>>,
+    ) {
+        let patterns: Vec<String> = values
+            .iter()
+            .map(|value| format!(r#"{{"x": [{value}]}}"#))
+            .collect();
+        let mut expected = vec![Vec::new(); EVENTS.len()];
+        for (i, pattern) in patterns.iter().enumerate() {
+            let found = alone
+                .entry(pattern.clone())
+                .or_insert_with(|| matches(std::slice::from_ref(pattern), mode));
+            for (all, found) in expected.iter_mut().zip(found) {
+                all.extend(found.iter().map(|_| i));
+            }
+        }
+        let actual = matches(&patterns, mode);
+        for ((value, actual), expected) in EVENTS.iter().zip(actual).zip(expected) {
+            assert_eq!(actual, expected, "event {value} against {patterns:?}");
+        }
+    }
+
+    #[test]
+    fn test_exact_after_anything_but_matches_only_itself() {
+        check(
+            &[OPERATORS[0], EXACTS[0]],
+            MatcherBuildMode::BuiltForComfort,
+            &mut FxHashMap::default(),
+        );
+    }
+
+    fn check_two_operators_in_each_order(mode: MatcherBuildMode) {
+        let mut alone = FxHashMap::default();
+        for a in OPERATORS {
+            for b in OPERATORS {
+                for exact in EXACTS {
+                    check(&[a, b, exact], mode, &mut alone);
+                    check(&[a, exact, b], mode, &mut alone);
+                    check(&[exact, a, b], mode, &mut alone);
+                    check(&[a, exact, b, EXACTS[1], EXACTS[2]], mode, &mut alone);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_exact_beside_two_operators_built_for_comfort() {
+        check_two_operators_in_each_order(MatcherBuildMode::BuiltForComfort);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_exact_beside_two_operators_built_for_speed() {
+        check_two_operators_in_each_order(MatcherBuildMode::BuiltForSpeed);
+    }
+}
+
+/// The byte budget counts buffer capacity, which depends on the order of the
+/// adds. A rebuild can change that order, but must keep each accepted pattern.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_rebuild_and_clone_keep_accepted_patterns_under_small_budgets() {
+    let cases: [&[&str]; 3] = [
+        &[r#"["a", 5.02]"#, r#"["ab"]"#, r#"["a"]"#],
+        &[
+            r#"["31.255.255.2aBA"]"#,
+            r#"[{"prefix": "a"}, "31.a55.255.255"]"#,
+            r#"["a"]"#,
+        ],
+        &[
+            r#"[{"cidr": "252.179.5.255/24"}]"#,
+            r#"["252.179.5.1"]"#,
+            r#"["a"]"#,
+        ],
+    ];
+    let events = [r#"{"x": "a"}"#, r#"{"x": "ab"}"#, r#"{"x": "252.179.5.1"}"#];
+    let found = |q: &Quamina<usize>| {
+        events.map(|event| {
+            let mut ids = q.matches_for_event(event.as_bytes()).unwrap();
+            ids.sort_unstable();
+            ids
+        })
+    };
+    for budget in (1_000..6_000).step_by(16) {
+        for values in cases {
+            let mut q = QuaminaBuilder::<usize>::new()
+                .with_arena_byte_budget(budget)
+                .build()
+                .unwrap();
+            for (id, value) in values.iter().enumerate() {
+                // The small budgets refuse some of these patterns.
+                let _ = q.add_pattern(id, &format!(r#"{{"x": {value}}}"#));
+            }
+            // Without a delete, a rebuild does nothing.
+            let _ = q.add_pattern(9, r#"{"y": [1]}"#);
+            q.delete_patterns(&9).unwrap();
+            let before = found(&q);
+            assert_eq!(found(&q.clone()), before, "clone, budget {budget}");
+            q.rebuild();
+            assert_eq!(found(&q), before, "rebuild, budget {budget}");
+        }
+    }
 }

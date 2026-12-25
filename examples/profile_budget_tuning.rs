@@ -1,7 +1,7 @@
 //! Performance-oriented budget tuning for the NFA→DFA two-tier strategy.
 //!
 //! Measures build time, memory, and match time per tier across all pattern types
-//! (regexp, shellstyle, wildcard, CIDR) so the budget constants can be tuned
+//! (regexp, shellstyle, wildcard) so the budget constants can be tuned
 //! for real-world performance:
 //!
 //!   EAGER_DFA_BUDGET_MULTIPLIER = 8,  EAGER_DFA_BUDGET_CAP = 10_000
@@ -14,10 +14,9 @@ use std::time::{Duration, Instant};
 
 use quamina::automaton::FieldMatcher;
 use quamina::automaton::arena::{
-    NfaBuffers, StateArena, StateId, make_cidr_arena_fa, make_shellstyle_arena_fa,
-    make_wildcard_arena_fa, merge_arena_nfas, traverse_arena_dfa, traverse_arena_nfa,
+    NfaBuffers, StateArena, StateId, make_shellstyle_arena_fa, make_wildcard_arena_fa,
+    merge_arena_nfas, traverse_arena_dfa, traverse_arena_nfa,
 };
-use quamina::json::CidrPattern;
 use quamina::regexp::{make_regexp_nfa_arena, parse_regexp};
 
 // ============================================================================
@@ -100,7 +99,6 @@ enum PatternKind {
     Regexp(&'static str),
     Shellstyle(&'static str),
     Wildcard(&'static str),
-    Cidr(&'static str),
 }
 
 struct PatternCase {
@@ -115,7 +113,6 @@ impl PatternCase {
             PatternKind::Regexp(_) => "regexp",
             PatternKind::Shellstyle(_) => "shell",
             PatternKind::Wildcard(_) => "wildcard",
-            PatternKind::Cidr(_) => "cidr",
         }
     }
 }
@@ -202,17 +199,6 @@ fn all_patterns() -> Vec<PatternCase> {
             kind: PatternKind::Wildcard("*critical"),
             values: &["critical", "system critical", "high critical"],
         },
-        // --- Group F: CIDR patterns —— epsilon-transition-based matching ---
-        PatternCase {
-            label: "cidr_192_16",
-            kind: PatternKind::Cidr("192.168.0.0/16"),
-            values: &["192.168.0.1", "192.168.1.1", "192.168.255.254"],
-        },
-        PatternCase {
-            label: "cidr_10_8",
-            kind: PatternKind::Cidr("10.0.0.0/8"),
-            values: &["10.0.0.1", "10.1.2.3", "10.255.255.255"],
-        },
     ]
 }
 
@@ -229,7 +215,7 @@ fn build_kind_frozen(kind: PatternKind) -> (StateArena, StateId) {
 
 /// Build arena with closures only (no flat tables) — ready for nfa_to_dfa.
 ///
-/// Shellstyle/wildcard/CIDR factory functions call `precompute_epsilon_closures`
+/// Shellstyle/wildcard factory functions call `precompute_epsilon_closures`
 /// internally; regexp requires an explicit call.
 fn build_kind(kind: PatternKind) -> (StateArena, StateId) {
     match kind {
@@ -246,11 +232,6 @@ fn build_kind(kind: PatternKind) -> (StateArena, StateId) {
         PatternKind::Wildcard(p) => {
             let nf = Arc::new(FieldMatcher::new());
             make_wildcard_arena_fa(p.as_bytes(), nf)
-        }
-        PatternKind::Cidr(p) => {
-            let cidr = CidrPattern::parse(p).expect("valid CIDR");
-            let nf = Arc::new(FieldMatcher::new());
-            make_cidr_arena_fa(&cidr, nf)
         }
     }
 }
