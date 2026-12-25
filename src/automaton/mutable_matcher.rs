@@ -4402,7 +4402,7 @@ mod tests {
         assert!(vm.singleton_match.borrow().is_some());
         assert!(vm.transition_map.borrow().is_empty());
         assert_eq!(reached(&vm, &[&exact], b"10.0.0.1"), [0usize]);
-        assert!(reached(&vm, &[&exact], b"::1").is_empty());
+        assert_eq!(reached(&vm, &[&exact], b"::1"), [] as [usize; 0]);
     }
 
     #[test]
@@ -4419,7 +4419,7 @@ mod tests {
         assert_eq!(size(), before, "a failed add must give its memory back");
         assert_eq!(vm.transition_map.borrow().len(), 1);
         assert_eq!(reached(&vm, &[&first], b"10.0.0.1"), [0usize]);
-        assert!(reached(&vm, &[&first], b"::1").is_empty());
+        assert_eq!(reached(&vm, &[&first], b"::1"), [] as [usize; 0]);
 
         let second = vm.add_transition(&cidr("::1/128"), 0).unwrap();
         assert_eq!(reached(&vm, &[&first, &second], b"::1"), [1usize]);
@@ -4437,7 +4437,7 @@ mod tests {
         assert!(vm.add_transition(&long, 10_000).is_err());
         assert_eq!(states(), before);
         assert_eq!(reached(&vm, &[&but], b"b"), [0usize]);
-        assert!(reached(&vm, &[&but], b"a").is_empty());
+        assert_eq!(reached(&vm, &[&but], b"a"), [] as [usize; 0]);
 
         let exact = vm
             .add_transition(&Matcher::Exact("\"b\"".to_string()), 0)
