@@ -414,6 +414,10 @@ pub struct StateArena {
     /// The number of states, from index 0, that have a computed closure. A
     /// rebuild skips these states.
     closures_computed: usize,
+    /// The number of states, from index 0, that more than one value can reach.
+    /// `alloc*` counts each new state as shared. Only the code that builds the
+    /// path of one string sets a lower number.
+    shared_len: usize,
     /// The field transitions of all states, one after the other, as
     /// `Arc::as_ptr` values. Populated by `flatten_tables()`.
     ft_ptrs: Vec<usize>,
@@ -481,6 +485,7 @@ impl StateArena {
             meta: Vec::new(),
             closure_data: Vec::new(),
             closures_computed: 0,
+            shared_len: 0,
             ft_ptrs: Vec::new(),
             dfa_lookup: Vec::new(),
         }
@@ -494,6 +499,7 @@ impl StateArena {
             // Most states store no closure, so this grows only when necessary.
             closure_data: Vec::new(),
             closures_computed: 0,
+            shared_len: 0,
             ft_ptrs: Vec::new(),
             dfa_lookup: Vec::new(),
         }
@@ -674,6 +680,7 @@ impl StateArena {
         };
         self.states.push(FaState::with_table(table));
         self.meta.push(meta);
+        self.shared_len = self.states.len();
         id
     }
 
@@ -737,6 +744,7 @@ impl StateArena {
         // Some of the dropped states may have been closed, so lower the
         // computed count to cover only the states that remain.
         self.closures_computed = self.closures_computed.min(n);
+        self.shared_len = self.shared_len.min(n);
     }
 
     /// Compute statistics about this arena's structure.
@@ -4104,6 +4112,7 @@ pub fn make_string_arena_fa(val: &[u8], next_field: Arc<FieldMatcher>) -> (State
 
     // Build the FA chain from end to start
     let start = make_string_arena_fa_step(val, match_state, &mut arena);
+    arena.shared_len = 0;
 
     arena.precompute_epsilon_closures();
     (arena, start)
@@ -4133,45 +4142,39 @@ fn make_string_arena_fa_step(val: &[u8], match_state: StateId, arena: &mut State
     current
 }
 
-/// Rollback data for an in-place trie insertion.
+/// The data to undo an insertion that the caller rejects after a budget check.
 ///
-/// `insert_string` and `insert_suffix` append states and edit at most one
-/// existing state. This records just enough old state to undo that mutation if
-/// the caller rejects the insertion after a budget check.
+/// Call `begin` before the insertion and `record` before each edit of a state.
 #[doc(hidden)]
 pub struct ArenaInsertRollback {
-    old_len: usize,
-    /// Capacities of `states` and `meta`. The byte budget counts capacity, so
-    /// an undone insertion that left them grown would fail later ones.
-    old_capacities: (usize, usize),
-    touched_state: StateId,
-    old_table: SmallTable,
-    old_field_transitions: SmallVec<[Arc<FieldMatcher>; 1]>,
+    len: usize,
+    /// The capacities of `states` and `meta`. The byte budget counts capacity.
+    capacities: (usize, usize),
+    edited: SmallVec<[(StateId, FaState); 1]>,
 }
 
 impl ArenaInsertRollback {
-    /// Undo the insertion this token was returned for.
-    pub fn rollback(self, arena: &mut StateArena) {
-        let touched = &mut arena[self.touched_state];
-        touched.table = self.old_table;
-        touched.field_transitions = self.old_field_transitions;
-        arena.truncate_states(self.old_len);
-        arena.states.shrink_to(self.old_capacities.0);
-        arena.meta.shrink_to(self.old_capacities.1);
+    pub(crate) fn begin(arena: &StateArena) -> Self {
+        Self {
+            len: arena.states.len(),
+            capacities: (arena.states.capacity(), arena.meta.capacity()),
+            edited: SmallVec::new(),
+        }
     }
-}
 
-pub(crate) fn arena_insert_rollback(
-    arena: &StateArena,
-    old_len: usize,
-    touched_state: StateId,
-) -> ArenaInsertRollback {
-    ArenaInsertRollback {
-        old_len,
-        old_capacities: (arena.states.capacity(), arena.meta.capacity()),
-        touched_state,
-        old_table: arena[touched_state].table.clone(),
-        old_field_transitions: arena[touched_state].field_transitions.clone(),
+    pub(crate) fn record(&mut self, arena: &StateArena, state: StateId) {
+        self.edited.push((state, arena[state].clone()));
+    }
+
+    /// Undo the insertion.
+    pub fn rollback(self, arena: &mut StateArena) {
+        // The first record of a state holds its original content.
+        for (state, original) in self.edited.into_iter().rev() {
+            arena[state] = original;
+        }
+        arena.truncate_states(self.len);
+        arena.states.shrink_to(self.capacities.0);
+        arena.meta.shrink_to(self.capacities.1);
     }
 }
 
@@ -4181,23 +4184,18 @@ pub(crate) fn arena_insert_rollback(
 /// of repeated `merge_arena_nfas` calls. It walks the existing trie, following
 /// existing transitions where they match and creating new states where they diverge.
 ///
-/// Other values can reach the first `shared_len` states too: a prefix,
-/// anything-but or regexp automaton leads many values to one state. An edit
-/// there would make those values match `val`'s pattern. The walk copies such a
-/// state and steps to the copy, which only `val`'s own prefix reaches. The
-/// start state needs no copy, because no transition leads back to it.
+/// The walk copies each shared state and edits the copy. Without the copy, other
+/// values that reach the state would match `val`'s pattern. No transition goes
+/// back to the start state, so it needs no copy.
 pub fn insert_string(
     arena: &mut StateArena,
     start: StateId,
     val: &[u8],
     field_matcher: Arc<FieldMatcher>,
-    shared_len: usize,
 ) -> ArenaInsertRollback {
-    let old_len = arena.len();
+    let mut rollback = ArenaInsertRollback::begin(arena);
+    let shared_len = arena.shared_len;
     let mut current = start;
-    // The first edit is the only one to a state from before this insertion:
-    // from there on, the walk is on states that it made.
-    let mut rollback = None;
 
     for i in 0..=val.len() {
         let byte = if i < val.len() {
@@ -4208,9 +4206,6 @@ pub fn insert_string(
 
         let next = arena[current].table.dstep(byte);
         if next.is_none() {
-            let rollback =
-                rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
-
             // No transition for this byte — create the remaining chain
             let match_state = arena.alloc();
             arena[match_state].field_transitions.push(field_matcher);
@@ -4231,17 +4226,19 @@ pub fn insert_string(
             }
 
             // Add transition from current state to the new chain
+            rollback.record(arena, current);
             arena[current].table.set_transition(byte, target);
+            arena.shared_len = shared_len;
             return rollback;
         }
         // Transition exists, follow it
         if next.index() < shared_len {
-            rollback.get_or_insert_with(|| arena_insert_rollback(arena, old_len, current));
-            let mut table = arena[next].table.clone();
-            // The copy does not loop to itself, so there is nothing to skip.
-            table.accel = None;
-            let copy = arena.alloc_with_table(table);
-            arena[copy].field_transitions = arena[next].field_transitions.clone();
+            let mut state = arena[next].clone();
+            // The copy does not loop to itself.
+            state.table.accel = None;
+            let copy = arena.alloc();
+            arena[copy] = state;
+            rollback.record(arena, current);
             arena[current].table.set_transition(byte, copy);
             current = copy;
         } else {
@@ -4250,8 +4247,9 @@ pub fn insert_string(
     }
 
     // Full path already exists — add field transition to the terminal state
-    let rollback = rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
+    rollback.record(arena, current);
     arena[current].field_transitions.push(field_matcher);
+    arena.shared_len = shared_len;
     rollback
 }
 
@@ -4298,14 +4296,12 @@ pub fn insert_suffix(
     reversed_bytes: &[u8],
     field_matcher: Arc<FieldMatcher>,
 ) -> ArenaInsertRollback {
-    let old_len = arena.len();
+    let mut rollback = ArenaInsertRollback::begin(arena);
     let mut current = start;
 
     for (i, &byte) in reversed_bytes.iter().enumerate() {
         let next = arena[current].table.dstep(byte);
         if next.is_none() {
-            let rollback = arena_insert_rollback(arena, old_len, current);
-
             // No transition — create the remaining chain
             let match_state = arena.alloc();
             arena[match_state].field_transitions.push(field_matcher);
@@ -4321,6 +4317,7 @@ pub fn insert_suffix(
             }
 
             // Connect current state to the new chain
+            rollback.record(arena, current);
             arena[current].table.set_transition(byte, target);
             return rollback;
         }
@@ -4329,7 +4326,7 @@ pub fn insert_suffix(
     }
 
     // Full path already exists — add field transition to the terminal state
-    let rollback = arena_insert_rollback(arena, old_len, current);
+    rollback.record(arena, current);
     arena[current].field_transitions.push(field_matcher);
     rollback
 }

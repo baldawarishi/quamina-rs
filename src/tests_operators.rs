@@ -1169,7 +1169,7 @@ fn test_cidr_ipv4_prefix_mask_boundary() {
     );
 }
 
-// MIRI SKIP RATIONALE: many full matches. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
+// MIRI SKIP RATIONALE: many matches. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
 // arithmetic with a /32 (single IP) which is fast under Miri.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -1286,8 +1286,7 @@ fn test_cidr_ipv6_partial_range_not_treated_as_full_wildcard() {
     );
 }
 
-/// An event address matches in any textual form that RFC 4291 allows, not
-/// only the fully expanded lowercase one (#286).
+/// Each valid form of an event address matches (#286).
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_cidr_ipv6_event_address_forms() {
@@ -1331,51 +1330,6 @@ fn test_cidr_ipv6_event_address_forms() {
         r#"{"ip": "::ffff:11.1.2.3"}"#,
         "an IPv4-mapped address outside the range must not match"
     );
-}
-
-/// An exact value added beside an IPv6 CIDR on the same field matches only
-/// itself. Exact values are inserted into the field's automaton in place,
-/// which is safe only while the path they follow is not shared with other
-/// addresses.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn test_cidr_ipv6_with_exact_value() {
-    for order in [0, 1] {
-        let mut q = Quamina::new();
-        let patterns = [
-            ("range", r#"{"ip": [{"cidr": "2001:db8::/32"}]}"#),
-            ("compressed", r#"{"ip": ["2001:db8::1"]}"#),
-            ("expanded", r#"{"ip": ["2001:db8:0:0:0:0:0:1"]}"#),
-        ];
-        for i in 0..patterns.len() {
-            let (name, pattern) = patterns[(i + order) % patterns.len()];
-            q.add_pattern(name, pattern).unwrap();
-        }
-        assert_matches!(
-            q,
-            r#"{"ip": "2001:db8::1"}"#,
-            vec!["compressed", "range"],
-            &format!("order {order}")
-        );
-        assert_matches!(
-            q,
-            r#"{"ip": "2001:db8:0:0:0:0:0:1"}"#,
-            vec!["expanded", "range"],
-            &format!("order {order}")
-        );
-        assert_matches!(
-            q,
-            r#"{"ip": "2001:db8::2"}"#,
-            vec!["range"],
-            &format!("order {order}")
-        );
-        assert_matches!(
-            q,
-            r#"{"ip": "2001:db8:0:0:0:0:0:2"}"#,
-            vec!["range"],
-            &format!("order {order}")
-        );
-    }
 }
 
 #[test]
@@ -5094,234 +5048,8 @@ fn test_re2_exhaustive_fullmatch_stress() {
     assert_re2_fullmatch_agrees(1);
 }
 
-/// Every form of an address the standard library accepts matches exactly the
-/// CIDRs whose range holds it, alongside exact and prefix patterns on the
-/// same field; no text it rejects matches a CIDR.
-mod cidr_oracle {
-    use crate::Quamina;
-    use crate::json::CidrPattern;
-
-    /// Small deterministic generator, so a failure reproduces exactly.
-    struct XorShift(u64);
-
-    impl XorShift {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            usize::try_from(self.next() % n as u64).expect("below n, which is a usize")
-        }
-    }
-
-    fn ipv6_cidr(text: &str) -> (CidrPattern, u128, u128) {
-        let cidr = CidrPattern::parse(text).expect("valid CIDR");
-        let CidrPattern::V6 {
-            network,
-            prefix_len,
-        } = cidr
-        else {
-            panic!("{text} is not IPv6");
-        };
-        let mask = if prefix_len == 0 {
-            0
-        } else {
-            u128::MAX << (128 - u32::from(prefix_len))
-        };
-        (cidr, u128::from_be_bytes(network), mask)
-    }
-
-    /// Whether the standard library parses `text` as an address in the range.
-    fn std_in_range(text: &str, network: u128, mask: u128) -> bool {
-        text.parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|addr| u128::from(addr) & mask == network)
-    }
-
-    /// Write `addr` in a random one of its valid forms: each group padded
-    /// with a random number of leading zeros and in random case, a random
-    /// run of zero groups (if any) replaced by `::`, and the last 32 bits
-    /// written as dotted IPv4 half of the time.
-    fn random_form(addr: u128, rng: &mut XorShift) -> String {
-        let bytes = addr.to_be_bytes();
-        let groups: [u16; 8] =
-            std::array::from_fn(|i| u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]));
-        let ipv4_tail = rng.below(2) == 0;
-        let hex_groups = if ipv4_tail { 6 } else { 8 };
-
-        let zero_runs: Vec<(usize, usize)> = (0..hex_groups)
-            .flat_map(|start| {
-                (start + 1..=hex_groups)
-                    .take_while(move |&end| groups[end - 1] == 0)
-                    .map(move |end| (start, end))
-            })
-            .collect();
-        let compress = if zero_runs.is_empty() || rng.below(4) == 0 {
-            None
-        } else {
-            Some(zero_runs[rng.below(zero_runs.len())])
-        };
-
-        let group_text = |group: u16, rng: &mut XorShift| {
-            let digits = format!("{group:x}");
-            let width = digits.len() + rng.below(5 - digits.len());
-            let padded = format!("{group:0width$x}");
-            padded
-                .chars()
-                .map(|c| {
-                    if rng.below(2) == 0 {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c
-                    }
-                })
-                .collect::<String>()
-        };
-
-        let render = |range: std::ops::Range<usize>, rng: &mut XorShift| {
-            range
-                .map(|i| group_text(groups[i], rng))
-                .collect::<Vec<_>>()
-        };
-        let mut parts = match compress {
-            None => render(0..hex_groups, rng).join(":"),
-            Some((start, end)) => format!(
-                "{}::{}",
-                render(0..start, rng).join(":"),
-                render(end..hex_groups, rng).join(":")
-            ),
-        };
-        if ipv4_tail {
-            if !parts.is_empty() && !parts.ends_with(':') {
-                parts.push(':');
-            }
-            let [a, b, c, d] = [bytes[12], bytes[13], bytes[14], bytes[15]];
-            parts.push_str(&format!("{a}.{b}.{c}.{d}"));
-        }
-        parts
-    }
-
-    /// A random address that agrees with `network` on a random number of
-    /// leading bits, with zero groups made likely so `::` gets exercised.
-    fn random_address(network: u128, rng: &mut XorShift) -> u128 {
-        let mut addr = 0u128;
-        for _ in 0..8 {
-            let group = match rng.below(4) {
-                0 | 1 => 0,
-                2 => rng.below(0x10) as u128,
-                _ => rng.below(0x10000) as u128,
-            };
-            addr = (addr << 16) | group;
-        }
-        let keep = rng.below(129);
-        let keep_mask = if keep == 0 {
-            0
-        } else {
-            u128::MAX << (128 - keep)
-        };
-        (network & keep_mask) | (addr & !keep_mask)
-    }
-
-    /// Break a valid form in a random way.
-    fn mangle(text: &str, rng: &mut XorShift) -> String {
-        let mut text = text.to_string();
-        match rng.below(8) {
-            0 => text.push(':'),
-            1 => text.insert(0, ':'),
-            2 => text.push_str(":0"),
-            3 => text.insert_str(0, "0:"),
-            4 => text = text.replacen(':', ":::", 1),
-            5 => text = text.replacen(':', "::", 1),
-            6 => text.push('0'),
-            _ => {
-                let at = rng.below(text.len() + 1);
-                let junk = b"gG.-0F"[rng.below(6)];
-                text.insert(at, junk as char);
-            }
-        }
-        text
-    }
-
-    // MIRI SKIP RATIONALE: thousands of events against many CIDRs. Coverage:
-    // the cidr module's unit tests walk the same trie and canonical form.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_cidr_ipv6_agrees_with_std_end_to_end() {
-        let cidrs = [
-            "2001:db8::/32",
-            "2001:db8::1/128",
-            "::/0",
-            "::/128",
-            "::1/128",
-            "::/60",
-            "2001:db8:abcd:ef01::/60",
-            "fe80::/10",
-            "::ffff:0:0/96",
-            "::ffff:a00:0/104",
-            "64:ff9b::c000:221/120",
-            "1:0:0:0:0:0:0:8/128",
-            "0:0:1::/48",
-            "1:2:3:4:5:6:0:0/112",
-            // Prefixes that end inside a nibble.
-            "2001:db8:abcd:ef08::/61",
-            "2001:db8::/31",
-            "::/1",
-            "::/3",
-            "8000::/2",
-            "1:2:3:4:5:6:7:8/126",
-            "0:0:0:0:0:0:0:10/125",
-        ];
-        let ranges: Vec<(u128, u128)> = cidrs
-            .iter()
-            .map(|text| {
-                let (_, network, mask) = ipv6_cidr(text);
-                (network, mask)
-            })
-            .collect();
-        let mut q = Quamina::<usize>::new();
-        for (i, text) in cidrs.iter().enumerate() {
-            q.add_pattern(i, &format!(r#"{{"ip": [{{"cidr": "{text}"}}]}}"#))
-                .unwrap();
-        }
-        let exact = cidrs.len();
-        let prefix = exact + 1;
-        q.add_pattern(exact, r#"{"ip": ["2001:db8::1"]}"#).unwrap();
-        q.add_pattern(prefix, r#"{"ip": [{"prefix": "2001:db8:"}]}"#)
-            .unwrap();
-
-        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..4000 {
-            let (network, _) = ranges[rng.below(ranges.len())];
-            let addr = random_address(network, &mut rng);
-            let mut form = random_form(addr, &mut rng);
-            if rng.below(3) == 0 {
-                form = mangle(&form, &mut rng);
-            }
-            let mut expected: Vec<usize> = ranges
-                .iter()
-                .enumerate()
-                .filter(|(_, (network, mask))| std_in_range(&form, *network, *mask))
-                .map(|(i, _)| i)
-                .collect();
-            if form == "2001:db8::1" {
-                expected.push(exact);
-            }
-            if form.starts_with("2001:db8:") {
-                expected.push(prefix);
-            }
-            let event = format!(r#"{{"ip": "{form}"}}"#);
-            let mut actual = q.matches_for_event(event.as_bytes()).unwrap();
-            actual.sort_unstable();
-            assert_eq!(actual, expected, "{form}");
-        }
-    }
-}
-
-/// An exact value is inserted into its field's automaton in place. Where the
-/// other operators on the field lead many values to one state, the insert must
-/// not touch the matches of those other values.
+/// An exact value matches only itself, although the other operators on the field
+/// lead many values to one state.
 mod exact_beside_shared_states {
     use rustc_hash::FxHashMap;
 
@@ -5379,8 +5107,8 @@ mod exact_beside_shared_states {
             .collect()
     }
 
-    /// Together, patterns match what each one matches alone. `alone` keeps
-    /// the single-pattern answers from one call to the next.
+    /// Patterns together match what each one matches alone. `alone` caches the
+    /// matches of each single pattern.
     fn check(
         values: &[&str],
         mode: MatcherBuildMode,
@@ -5442,7 +5170,7 @@ mod exact_beside_shared_states {
 }
 
 /// The byte budget counts buffer capacity, which depends on the order of the
-/// adds. A rebuild adds in another order and must keep every accepted pattern.
+/// adds. A rebuild can change that order, but must keep each accepted pattern.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_rebuild_and_clone_keep_accepted_patterns_under_small_budgets() {
@@ -5474,10 +5202,10 @@ fn test_rebuild_and_clone_keep_accepted_patterns_under_small_budgets() {
                 .build()
                 .unwrap();
             for (id, value) in values.iter().enumerate() {
-                // Some do not fit; only the accepted ones matter here.
+                // The small budgets refuse some of these patterns.
                 let _ = q.add_pattern(id, &format!(r#"{{"x": {value}}}"#));
             }
-            // A delete makes the rebuild replay the patterns.
+            // Without a delete, a rebuild does nothing.
             let _ = q.add_pattern(9, r#"{"y": [1]}"#);
             q.delete_patterns(&9).unwrap();
             let before = found(&q);

@@ -207,7 +207,7 @@ Match IPv4 or IPv6 addresses with Classless Inter-Domain Routing (CIDR) notation
 {"ip": [{"cidr": "2001:db8::/32"}]}
 ```
 
-An address in an event matches in any form the Rust standard library parses. For IPv6 that is every form RFC 4291 allows: `2001:db8::1`, `2001:0DB8:0:0:0:0:0:1`, and `2001:db8::192.0.2.1` are all in `2001:db8::/32`. An IPv4 address must be dotted decimal without leading zeros, like `10.0.0.1`. IPv4 and IPv6 ranges stay separate: `::ffff:10.0.0.1` does not match `10.0.0.0/8`.
+An event address can have any valid form. For example, `2001:db8::1`, `2001:0DB8:0:0:0:0:0:1` and `2001:db8::192.0.2.1` are all in `2001:db8::/32`. An IPv4 address must not have leading zeros. An IPv6 address does not match an IPv4 range: `::ffff:10.0.0.1` is not in `10.0.0.0/8`.
 
 #### Regular expressions
 
