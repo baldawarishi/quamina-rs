@@ -2843,7 +2843,7 @@ const FIELD_VALUES: [&str; 16] = [
 ];
 
 #[test]
-fn test_a_pattern_does_not_change_the_matches_of_another_pattern() {
+fn test_pattern_pairs_match_as_they_do_alone() {
     let pair_stride = if cfg!(miri) { 281 } else { 1 };
     let pattern = |matchers: &str| format!(r#"{{"k": [{matchers}]}}"#);
     let events = FIELD_VALUES.map(|value| format!(r#"{{"k": {value}}}"#));
@@ -2882,7 +2882,46 @@ fn test_a_pattern_does_not_change_the_matches_of_another_pattern() {
 }
 
 #[test]
-fn test_a_rejected_exact_value_does_not_change_the_matches_of_another_pattern() {
+fn test_exact_strings_share_prefix_under_tight_budget() {
+    let mut q = QuaminaBuilder::new()
+        .with_arena_byte_budget(2048)
+        .build()
+        .unwrap();
+    for value in ["abc", "abd", "abe"] {
+        q.add_pattern(value, &format!(r#"{{"k":["{value}"]}}"#))
+            .unwrap();
+    }
+    assert_matches!(q, r#"{"k":"abe"}"#, vec!["abe"]);
+}
+
+#[test]
+fn test_exact_values_across_merges() {
+    for mode in [
+        MatcherBuildMode::BuiltForComfort,
+        MatcherBuildMode::BuiltForSpeed,
+    ] {
+        let mut q = Quamina::new();
+        q.set_matcher_build_mode(mode);
+        assert_add_ok!(q, "except", r#"{"k":[{"anything-but":["a"]}]}"#);
+        assert_add_ok!(q, "b", r#"{"k":["b"]}"#);
+        assert_add_ok!(q, "prefix", r#"{"k":[{"prefix":"b"}]}"#);
+        assert_add_ok!(q, "bz", r#"{"k":["bz"]}"#);
+        let matches = |value: &str| {
+            let mut ids = q
+                .matches_for_event(format!(r#"{{"k":"{value}"}}"#).as_bytes())
+                .unwrap();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(matches("b"), ["b", "except", "prefix"]);
+        assert_eq!(matches("bz"), ["bz", "except", "prefix"]);
+        assert_eq!(matches("by"), ["except", "prefix"]);
+        assert_eq!(matches("c"), ["except"]);
+    }
+}
+
+#[test]
+fn test_rejected_exact_preserves_ignore_case_matches() {
     let mut q = QuaminaBuilder::<&str>::new()
         .with_arena_byte_budget(10_000)
         .build()
@@ -2896,7 +2935,7 @@ fn test_a_rejected_exact_value_does_not_change_the_matches_of_another_pattern() 
 }
 
 #[test]
-fn test_unreachable_states_do_not_count_against_the_budget_of_an_exact_value() {
+fn test_exact_insert_compacts_unreachable_states() {
     let mut q = QuaminaBuilder::<usize>::new()
         .with_arena_byte_budget(12_000)
         .build()
