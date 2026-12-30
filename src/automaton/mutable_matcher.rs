@@ -285,6 +285,8 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     /// Whether main_arena contains NFA states (epsilon transitions or spinout states).
     /// When false, the fast traverse_arena_dfa path can be used instead of traverse_arena_nfa.
     pub(crate) main_arena_is_nfa: RefCell<bool>,
+    /// The `shared_len` of main_arena for [`insert_string`].
+    pub(crate) main_arena_shared_len: Cell<usize>,
     /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
     /// Contains reversed suffix bytes; uses traverse_arena_dfa_backward at match time.
     pub(crate) suffix_arena: RefCell<Option<(StateArena, StateId)>>,
@@ -337,6 +339,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             arena_bufs: RefCell::new(ArenaNfaBuffers::new()),
             main_arena: RefCell::new(None),
             main_arena_is_nfa: RefCell::new(false),
+            main_arena_shared_len: Cell::new(0),
             suffix_arena: RefCell::new(None),
             closure_scratch: RefCell::new(ClosureScratch::new()),
             frozen: FrozenCache::default(),
@@ -345,12 +348,29 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
 
     /// Check main_arena budget. Call after any in-place arena mutation.
     fn check_main_arena_budget(&self, budget: usize) -> Result<(), crate::QuaminaError> {
-        let main = self.main_arena.borrow();
-        if let Some((arena, _)) = main.as_ref() {
-            check_byte_budget(arena.estimated_byte_size(), budget)
+        let mut main = self.main_arena.borrow_mut();
+        if let Some((arena, start)) = main.as_mut() {
+            self.fit_budget(arena, start, budget)
         } else {
             Ok(())
         }
+    }
+
+    /// Drop the unreachable states of a main arena that is over `budget`. If it
+    /// is still over, fail and leave it unchanged.
+    fn fit_budget(
+        &self,
+        arena: &mut StateArena,
+        start: &mut StateId,
+        budget: usize,
+    ) -> Result<(), crate::QuaminaError> {
+        if budget != 0 && arena.estimated_byte_size() > budget {
+            let (compacted, compacted_start) = clone_arena_subset(arena, *start);
+            check_byte_budget(compacted.estimated_byte_size(), budget)?;
+            self.main_arena_shared_len.set(compacted.len());
+            (*arena, *start) = (compacted, compacted_start);
+        }
+        Ok(())
     }
 
     fn check_suffix_arena_budget(&self, budget: usize) -> Result<(), crate::QuaminaError> {
@@ -492,33 +512,20 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         if let Some((existing_arena, existing_start)) = main.as_mut() {
             let old_start = *existing_start;
             let old_len = existing_arena.len();
-            let merged_start =
+            *existing_start =
                 append_merge_arena_nfas(existing_arena, old_start, &new_arena, new_start);
             if *self.main_arena_is_nfa.borrow() {
                 existing_arena
                     .precompute_epsilon_closures_into(&mut self.closure_scratch.borrow_mut());
             }
-
-            if budget != 0 {
-                let merged_size = existing_arena.estimated_byte_size();
-                if merged_size > budget {
-                    // The appended arena keeps unreachable history, so weigh the
-                    // pattern against the live reachable subset instead. Only the
-                    // compacted automaton has to fit the budget.
-                    let (compacted, compacted_start) =
-                        clone_arena_subset(existing_arena, merged_start);
-                    if let Err(err) = check_byte_budget(compacted.estimated_byte_size(), budget) {
-                        existing_arena.truncate_states(old_len);
-                        *existing_start = old_start;
-                        return Err(err);
-                    }
-                    *existing_arena = compacted;
-                    *existing_start = compacted_start;
-                    return Ok(());
-                }
+            if let Err(err) = self.fit_budget(existing_arena, existing_start, budget) {
+                existing_arena.truncate_states(old_len);
+                *existing_start = old_start;
+                return Err(err);
             }
-            *existing_start = merged_start;
+            self.main_arena_shared_len.set(existing_arena.len());
         } else {
+            self.main_arena_shared_len.set(new_arena.len());
             *main = Some((new_arena, new_start));
         }
         Ok(())
@@ -747,6 +754,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                     *start,
                     val,
                     registered.next_arc.clone(),
+                    self.main_arena_shared_len.get(),
                 ));
             }
         }
@@ -811,7 +819,13 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let insert_rollback = {
             let mut main = self.main_arena.borrow_mut();
             let (arena, start) = main.as_mut().unwrap();
-            insert_string(arena, *start, val, registered.next_arc.clone())
+            insert_string(
+                arena,
+                *start,
+                val,
+                registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
+            )
         };
         if let Err(err) = self.check_main_arena_budget(budget) {
             self.rollback_direct_main_arena_insert(
@@ -863,12 +877,14 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                 *start,
                 val,
                 registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
             ));
             insert_rollbacks.push(insert_string(
                 arena,
                 *start,
                 &q_num,
                 registered.next_arc.clone(),
+                self.main_arena_shared_len.get(),
             ));
         }
         if let Err(err) = self.check_main_arena_budget(budget) {
@@ -4471,14 +4487,9 @@ mod tests {
             let probe: MutableValueMatcher<String> = MutableValueMatcher::new();
             probe.add_string_transition(&singleton_accepted, 0).unwrap();
             probe.add_string_transition(&singleton_rejected, 0).unwrap();
-            probe
-                .main_arena
-                .borrow()
-                .as_ref()
-                .expect("main arena should exist")
-                .0
-                .estimated_byte_size()
-                - 1
+            let main = probe.main_arena.borrow();
+            let (arena, start) = main.as_ref().expect("main arena should exist");
+            clone_arena_subset(arena, *start).0.estimated_byte_size() - 1
         };
 
         let singleton_vm: MutableValueMatcher<String> = MutableValueMatcher::new();

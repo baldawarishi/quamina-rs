@@ -2798,6 +2798,120 @@ fn test_zero_states_panics() {
     let _ = QuaminaBuilder::<&str>::new().with_max_states_per_pattern(0);
 }
 
+const FIELD_MATCHERS: [&str; 23] = [
+    r#""b""#,
+    r#""bz""#,
+    r#""b", "bz""#,
+    r#""10.0.0.7""#,
+    "5",
+    "12",
+    "true",
+    r#"{"prefix": "b"}"#,
+    r#"{"suffix": "z"}"#,
+    r#"{"wildcard": "c*d"}"#,
+    r#"{"wildcard": "b*"}"#,
+    r#"{"shellstyle": "*z"}"#,
+    r#"{"numeric": [">", 10, "<=", 20]}"#,
+    r#"{"numeric": ["<", 9]}"#,
+    r#"{"numeric": [">", 3]}"#,
+    r#"{"cidr": "10.0.0.0/24"}"#,
+    r#"{"equals-ignore-case": "BZ"}"#,
+    r#"{"anything-but": ["a", "b"]}"#,
+    r#"{"anything-but": [7]}"#,
+    r#"{"regexp": "b.*"}"#,
+    r#"{"regexp": "1[0-9.]+"}"#,
+    r#"{"regexp": "[bc].?"}"#,
+    r#"{"regexp": "b(?!z).?"}"#,
+];
+const FIELD_VALUES: [&str; 16] = [
+    r#""a""#,
+    r#""b""#,
+    r#""bz""#,
+    r#""Bz""#,
+    r#""bzz""#,
+    r#""cxd""#,
+    r#""10.0.0.7""#,
+    r#""10.0.0.8""#,
+    r#""10.0.1.7""#,
+    "5",
+    "7",
+    "12",
+    "13",
+    "-3",
+    "15.5",
+    "true",
+];
+
+#[test]
+fn test_a_pattern_does_not_change_the_matches_of_another_pattern() {
+    let pair_stride = if cfg!(miri) { 281 } else { 1 };
+    let pattern = |matchers: &str| format!(r#"{{"k": [{matchers}]}}"#);
+    let events = FIELD_VALUES.map(|value| format!(r#"{{"k": {value}}}"#));
+
+    for mode in [
+        MatcherBuildMode::BuiltForComfort,
+        MatcherBuildMode::BuiltForSpeed,
+    ] {
+        let matches_on_each_event = |matchers: &[&str]| {
+            let mut q = Quamina::new();
+            q.set_matcher_build_mode(mode);
+            for (id, matcher) in matchers.iter().enumerate() {
+                q.add_pattern(id, &pattern(matcher)).unwrap();
+            }
+            events.clone().map(|event| {
+                let ids = q.matches_for_event(event.as_bytes()).unwrap();
+                [ids.contains(&0), ids.contains(&1)]
+            })
+        };
+        let pairs = FIELD_MATCHERS
+            .iter()
+            .flat_map(|first| FIELD_MATCHERS.iter().map(move |second| (first, second)));
+        for (first, second) in pairs.step_by(pair_stride) {
+            let together = matches_on_each_event(&[first, second]);
+            let first_alone = matches_on_each_event(&[first]);
+            let second_alone = matches_on_each_event(&[second]);
+            for (i, event) in events.iter().enumerate() {
+                assert_eq!(
+                    together[i],
+                    [first_alone[i][0], second_alone[i][0]],
+                    "{mode:?}, {first} then {second}, {event}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_a_rejected_exact_value_does_not_change_the_matches_of_another_pattern() {
+    let mut q = QuaminaBuilder::<&str>::new()
+        .with_arena_byte_budget(10_000)
+        .build()
+        .unwrap();
+    assert_add_ok!(q, "ignore-case", r#"{"k": [{"equals-ignore-case": "bz"}]}"#);
+    let over_budget = format!(r#"{{"k": ["bz", "bz{}"]}}"#, "z".repeat(200));
+    assert_add_err!(q, "rejected", &over_budget);
+
+    assert_matches!(q, r#"{"k": "bz"}"#, vec!["ignore-case"]);
+    assert_matches!(q, r#"{"k": "BZ"}"#, vec!["ignore-case"]);
+}
+
+#[test]
+fn test_unreachable_states_do_not_count_against_the_budget_of_an_exact_value() {
+    let mut q = QuaminaBuilder::<usize>::new()
+        .with_arena_byte_budget(12_000)
+        .build()
+        .unwrap();
+    for i in 0..8 {
+        q.add_pattern(i, r#"{"k": [{"prefix": "abcdefgh"}]}"#)
+            .unwrap();
+        q.add_pattern(i, r#"{"k": ["abcdefgh"]}"#).unwrap();
+    }
+    assert_eq!(
+        q.matches_for_event(br#"{"k": "abcdefgh"}"#).unwrap().len(),
+        8
+    );
+}
+
 // --- State Count Limit Tests ---
 
 #[test]
