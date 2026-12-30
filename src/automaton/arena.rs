@@ -4133,14 +4133,11 @@ fn make_string_arena_fa_step(val: &[u8], match_state: StateId, arena: &mut State
     current
 }
 
-/// Rollback data for an in-place trie insertion.
-///
-/// `insert_string` and `insert_suffix` append states and edit at most one
-/// existing state. This records just enough old state to undo that mutation if
-/// the caller rejects the insertion after a budget check.
+/// An insertion edits at most one existing state. The budget counts buffer capacity.
 #[doc(hidden)]
 pub struct ArenaInsertRollback {
     old_len: usize,
+    capacities: (usize, usize),
     touched_state: StateId,
     old_table: SmallTable,
     old_field_transitions: SmallVec<[Arc<FieldMatcher>; 1]>,
@@ -4153,6 +4150,8 @@ impl ArenaInsertRollback {
         touched.table = self.old_table;
         touched.field_transitions = self.old_field_transitions;
         arena.truncate_states(self.old_len);
+        arena.states.shrink_to(self.capacities.0);
+        arena.meta.shrink_to(self.capacities.1);
     }
 }
 
@@ -4163,20 +4162,15 @@ fn arena_insert_rollback(
 ) -> ArenaInsertRollback {
     ArenaInsertRollback {
         old_len,
+        capacities: (arena.states.capacity(), arena.meta.capacity()),
         touched_state,
         old_table: arena[touched_state].table.clone(),
         old_field_transitions: arena[touched_state].field_transitions.clone(),
     }
 }
 
-/// Insert a string into an existing arena in-place, sharing prefix structure.
-///
-/// This is O(L) per string where L is the string length, avoiding the O(n²) cost
-/// of repeated `merge_arena_nfas` calls. It walks the existing trie, following
-/// existing transitions where they match and creating new states where they diverge.
-///
-/// Other values can also lead to the states below `shared_len`, so the walk copies
-/// such a state before it changes it.
+/// Insert an exact value in O(L). Copy states below `shared_len` before
+/// editing them because other values may reach them.
 pub fn insert_string(
     arena: &mut StateArena,
     start: StateId,
@@ -4227,6 +4221,8 @@ pub fn insert_string(
             rollback.get_or_insert_with(|| arena_insert_rollback(arena, old_len, current));
             let copy = arena.alloc();
             arena[copy] = arena[next].clone();
+            // A self-loop still points to the original state.
+            arena[copy].table.accel = None;
             arena[current].table.set_transition(byte, copy);
             current = copy;
         } else {
@@ -6215,6 +6211,28 @@ mod arena_stats_utility_tests {
         assert_eq!(a.max_ceilings, 4);
         assert_eq!(a.max_epsilons, 3);
         assert_eq!(a.max_closure_len, 5);
+    }
+
+    #[test]
+    fn test_copied_loop_loses_acceleration() {
+        let mut arena = StateArena::new();
+        let start = arena.alloc();
+        let loop_id = arena.alloc();
+        arena[start].table.set_transition(b'a', loop_id);
+        arena[loop_id].table.set_transition(b'a', loop_id);
+        arena[loop_id].table.accel = Some(AccelInfo::CANDIDATE);
+        let shared_len = arena.len();
+        insert_string(
+            &mut arena,
+            start,
+            b"a",
+            Arc::new(FieldMatcher::new()),
+            shared_len,
+        );
+        let copy = arena[start].table.dstep(b'a');
+        assert_eq!(arena[copy].table.dstep(b'a'), loop_id);
+        assert!(arena[copy].table.accel.is_none());
+        assert!(arena[loop_id].table.accel.is_some());
     }
 
     #[test]
