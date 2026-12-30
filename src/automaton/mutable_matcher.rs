@@ -151,6 +151,31 @@ fn build_primary_verify_pattern(
         .collect()
 }
 
+/// Replaying live patterns can grow buffers differently after a deletion.
+#[derive(Clone, Copy)]
+pub(super) enum InsertBudget {
+    Enforce(usize),
+    Replay(usize),
+}
+
+impl InsertBudget {
+    fn apply<T>(
+        self,
+        mut insert: impl FnMut(usize) -> Result<T, crate::QuaminaError>,
+    ) -> Result<T, crate::QuaminaError> {
+        match self {
+            Self::Enforce(limit) => insert(limit),
+            // Keep normal compaction. If a previously accepted value no longer
+            // fits, retry just that insertion after its rollback. Earlier fields
+            // and alternatives have already been installed.
+            Self::Replay(limit) => match insert(limit) {
+                Err(crate::QuaminaError::PatternTooComplex(_)) => insert(0),
+                result => result,
+            },
+        }
+    }
+}
+
 /// A mutable field matcher used during pattern building.
 /// This is similar to Go's fieldMatcher with its updateable atomic pointer.
 #[derive(Default)]
@@ -212,6 +237,15 @@ impl<X: Clone + Eq + std::hash::Hash> MutableFieldMatcher<X> {
         matchers: &[crate::json::Matcher],
         budget: usize,
     ) -> Result<Vec<Rc<Self>>, crate::QuaminaError> {
+        self.add_transition_with_budget(path, matchers, InsertBudget::Enforce(budget))
+    }
+
+    pub(super) fn add_transition_with_budget(
+        &self,
+        path: &str,
+        matchers: &[crate::json::Matcher],
+        budget: InsertBudget,
+    ) -> Result<Vec<Rc<Self>>, crate::QuaminaError> {
         use crate::json::Matcher;
 
         self.frozen.clear();
@@ -233,14 +267,15 @@ impl<X: Clone + Eq + std::hash::Hash> MutableFieldMatcher<X> {
         if all_exact.len() == matchers.len() {
             // All matchers are Exact strings: insert them into one shared trie
             // so they share a single continuation.
-            let next_fm = vm.add_string_transitions_bulk(&all_exact, budget)?;
+            let next_fm =
+                budget.apply(|limit| vm.add_string_transitions_bulk(&all_exact, limit))?;
             return Ok(vec![next_fm]);
         }
 
         // Fall back to one-by-one processing
         let mut next_states = Vec::new();
         for matcher in matchers {
-            let next_fm = vm.add_transition(matcher, budget)?;
+            let next_fm = budget.apply(|limit| vm.add_transition(matcher, limit))?;
             next_states.push(next_fm);
         }
         Ok(next_states)
@@ -514,7 +549,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let mut main = self.main_arena.borrow_mut();
         if let Some((existing_arena, existing_start)) = main.as_mut() {
             let old_start = *existing_start;
-            let old_len = existing_arena.len();
+            let rollback = existing_arena.append_rollback();
             *existing_start =
                 append_merge_arena_nfas(existing_arena, old_start, &new_arena, new_start);
             if *self.main_arena_is_nfa.borrow() {
@@ -522,7 +557,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                     .precompute_epsilon_closures_into(&mut self.closure_scratch.borrow_mut());
             }
             if let Err(err) = self.fit_budget(existing_arena, existing_start, budget) {
-                existing_arena.truncate_states(old_len);
+                rollback(existing_arena);
                 *existing_start = old_start;
                 return Err(err);
             }
@@ -3709,6 +3744,23 @@ mod tests {
     }
 
     #[test]
+    fn test_rejected_prefix_merge_restores_capacity() {
+        let vm = MutableValueMatcher::<usize>::new();
+        vm.add_prefix_transition(b"\"abcdef", 0).unwrap();
+        let bytes = || {
+            vm.main_arena
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .estimated_byte_size()
+        };
+        let budget = bytes();
+        assert!(vm.add_prefix_transition(b"\"ghijklmnopq", budget).is_err());
+        assert_eq!(bytes(), budget);
+    }
+
+    #[test]
     fn test_merge_into_main_arena_budget_boundary() {
         // The merge budget check rejects only when the merged size strictly
         // exceeds the live reachable arena budget. Compute the compacted live
@@ -3796,12 +3848,13 @@ mod tests {
         let accepted_fm = vm
             .add_prefix_transition(accepted_prefix, 0)
             .expect("first pattern should build");
-        let (old_start, old_len, old_transition_count, old_nfa_flag) = {
+        let (old_start, old_len, old_bytes, old_transition_count, old_nfa_flag) = {
             let main = vm.main_arena.borrow();
             let (arena, start) = main.as_ref().expect("main arena should exist");
             (
                 *start,
                 arena.len(),
+                arena.estimated_byte_size(),
                 vm.transition_map.borrow().len(),
                 *vm.main_arena_is_nfa.borrow(),
             )
@@ -3817,6 +3870,7 @@ mod tests {
             let main = vm.main_arena.borrow();
             let (arena, start) = main.as_ref().expect("main arena should exist");
             assert_eq!(*start, old_start, "live start must be restored");
+            assert_eq!(arena.estimated_byte_size(), old_bytes);
             assert_eq!(arena.len(), old_len, "appended states must be truncated");
         }
         assert_eq!(

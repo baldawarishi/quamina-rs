@@ -499,6 +499,21 @@ impl StateArena {
         }
     }
 
+    /// An append leaves existing states in place. Undo its growth on rejection,
+    /// including the spare capacity charged to the build budget.
+    pub(crate) fn append_rollback(&self) -> impl FnOnce(&mut Self) + use<> {
+        let len = self.len();
+        let states = self.states.capacity();
+        let meta = self.meta.capacity();
+        let closures = self.closure_data.capacity();
+        move |arena| {
+            arena.truncate_states(len);
+            arena.states.shrink_to(states);
+            arena.meta.shrink_to(meta);
+            arena.closure_data.shrink_to(closures);
+        }
+    }
+
     /// The bytes of the flat buffers, from their capacities.
     #[must_use]
     pub const fn estimated_byte_size(&self) -> usize {
