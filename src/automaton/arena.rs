@@ -4174,14 +4174,19 @@ fn arena_insert_rollback(
 /// This is O(L) per string where L is the string length, avoiding the O(n²) cost
 /// of repeated `merge_arena_nfas` calls. It walks the existing trie, following
 /// existing transitions where they match and creating new states where they diverge.
+///
+/// Other values can also lead to the states below `shared_len`, so the walk copies
+/// such a state before it changes it.
 pub fn insert_string(
     arena: &mut StateArena,
     start: StateId,
     val: &[u8],
     field_matcher: Arc<FieldMatcher>,
+    shared_len: usize,
 ) -> ArenaInsertRollback {
     let old_len = arena.len();
     let mut current = start;
+    let mut rollback = None;
 
     for i in 0..=val.len() {
         let byte = if i < val.len() {
@@ -4192,7 +4197,8 @@ pub fn insert_string(
 
         let next = arena[current].table.dstep(byte);
         if next.is_none() {
-            let rollback = arena_insert_rollback(arena, old_len, current);
+            let rollback =
+                rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
 
             // No transition for this byte — create the remaining chain
             let match_state = arena.alloc();
@@ -4217,12 +4223,19 @@ pub fn insert_string(
             arena[current].table.set_transition(byte, target);
             return rollback;
         }
-        // Transition exists, follow it
-        current = next;
+        if next.index() < shared_len {
+            rollback.get_or_insert_with(|| arena_insert_rollback(arena, old_len, current));
+            let copy = arena.alloc();
+            arena[copy] = arena[next].clone();
+            arena[current].table.set_transition(byte, copy);
+            current = copy;
+        } else {
+            current = next;
+        }
     }
 
     // Full path already exists — add field transition to the terminal state
-    let rollback = arena_insert_rollback(arena, old_len, current);
+    let rollback = rollback.unwrap_or_else(|| arena_insert_rollback(arena, old_len, current));
     arena[current].field_transitions.push(field_matcher);
     rollback
 }
@@ -6202,6 +6215,20 @@ mod arena_stats_utility_tests {
         assert_eq!(a.max_ceilings, 4);
         assert_eq!(a.max_epsilons, 3);
         assert_eq!(a.max_closure_len, 5);
+    }
+
+    #[test]
+    fn test_insert_string_copies_only_shared_states() {
+        let mut arena = StateArena::new();
+        let start = arena.alloc();
+        let mut len_after_insert = |shared_len| {
+            let next = Arc::new(FieldMatcher::new());
+            insert_string(&mut arena, start, b"a", next, shared_len);
+            arena.len()
+        };
+        let len = len_after_insert(0);
+        assert_eq!(len_after_insert(1), len);
+        assert_eq!(len_after_insert(len), len + 2);
     }
 
     #[test]
