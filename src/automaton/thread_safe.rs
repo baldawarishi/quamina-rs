@@ -447,12 +447,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             // Traverse suffix_arena backward (right-to-left DFA for suffix patterns)
             if let Some((ref arena, start)) = self.suffix_arena {
                 bufs.arena_bufs.transitions.clear();
-                traverse_arena_dfa_backward(
-                    arena,
-                    start,
-                    value_to_match,
-                    &mut bufs.arena_bufs.transitions,
-                );
+                traverse_arena_dfa_backward(arena, start, value, &mut bufs.arena_bufs.transitions);
 
                 for &ptr in &bufs.arena_bufs.transitions {
                     if let Some(frozen_fm) = self.transition_map.get(&ptr) {

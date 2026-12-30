@@ -1222,7 +1222,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         };
 
         if !has_singleton {
-            self.collect_arena_transitions(value_to_match, &transition_map, &mut result);
+            self.collect_arena_transitions(value, value_to_match, &transition_map, &mut result);
         }
 
         self.collect_multi_condition_transitions(value_to_match, &transition_map, &mut result);
@@ -1249,6 +1249,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
     /// matched field-matcher into `result`.
     fn collect_arena_transitions(
         &self,
+        value: &[u8],
         value_to_match: &[u8],
         transition_map: &FxHashMap<*const FieldMatcher, Rc<MutableFieldMatcher<X>>>,
         result: &mut Vec<Rc<MutableFieldMatcher<X>>>,
@@ -1272,7 +1273,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         if let Some((ref arena, start)) = *self.suffix_arena.borrow() {
             let mut arena_bufs = self.arena_bufs.borrow_mut();
             arena_bufs.transitions.clear();
-            traverse_arena_dfa_backward(arena, start, value_to_match, &mut arena_bufs.transitions);
+            traverse_arena_dfa_backward(arena, start, value, &mut arena_bufs.transitions);
 
             for &ptr in &arena_bufs.transitions {
                 if let Some(mutable_fm) = transition_map.get(&(ptr as *const FieldMatcher)) {
@@ -3265,6 +3266,19 @@ mod tests {
             is_number: false,
         }];
         assert_eq!(cm.matches_for_fields(&un_match), vec!["p2".to_string()]);
+    }
+
+    #[test]
+    fn test_suffix_does_not_match_a_number_beside_a_numeric_pattern() {
+        let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
+        let suffix = vm.add_suffix_transition("z", 0).unwrap();
+        let number = vm.add_numeric_transition(73361.0, 0).unwrap();
+
+        let mut bufs = NfaBuffers::new();
+        let on_number = vm.transition_on(b"73361", true, &mut bufs);
+        assert!(matches!(&on_number[..], [fm] if Rc::ptr_eq(fm, &number)));
+        let on_string = vm.transition_on(b"\"abz\"", false, &mut bufs);
+        assert!(matches!(&on_string[..], [fm] if Rc::ptr_eq(fm, &suffix)));
     }
 
     #[test]
