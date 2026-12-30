@@ -285,7 +285,7 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     /// Whether main_arena contains NFA states (epsilon transitions or spinout states).
     /// When false, the fast traverse_arena_dfa path can be used instead of traverse_arena_nfa.
     pub(crate) main_arena_is_nfa: RefCell<bool>,
-    /// The `shared_len` of main_arena for [`insert_string`].
+    /// States below this index may be shared.
     pub(crate) main_arena_shared_len: Cell<usize>,
     /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
     /// Contains reversed suffix bytes; uses traverse_arena_dfa_backward at match time.
@@ -319,6 +319,7 @@ struct DirectMainArenaInsert<X: Clone + Eq + std::hash::Hash> {
     singleton_transition: Option<Rc<MutableFieldMatcher<X>>>,
     transition_keys: Option<FxHashSet<*const FieldMatcher>>,
     main_arena_is_nfa: bool,
+    shared_len: usize,
 }
 
 impl<X: Clone + Eq + std::hash::Hash> Default for MutableValueMatcher<X> {
@@ -356,8 +357,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         }
     }
 
-    /// Drop the unreachable states of a main arena that is over `budget`. If it
-    /// is still over, fail and leave it unchanged.
+    /// Compact an over-budget arena only if its reachable states fit.
     fn fit_budget(
         &self,
         arena: &mut StateArena,
@@ -437,6 +437,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             singleton_transition,
             transition_keys,
             main_arena_is_nfa: *self.main_arena_is_nfa.borrow(),
+            shared_len: self.main_arena_shared_len.get(),
         }
     }
 
@@ -453,6 +454,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             singleton_transition,
             transition_keys,
             main_arena_is_nfa,
+            shared_len,
         } = snapshot;
 
         {
@@ -473,6 +475,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             *self.singleton_transition.borrow_mut() = singleton_transition;
         }
         *self.main_arena_is_nfa.borrow_mut() = main_arena_is_nfa;
+        self.main_arena_shared_len.set(shared_len);
 
         if let Some(old_keys) = transition_keys {
             self.transition_map
@@ -570,10 +573,16 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         singleton: TakenSingleton<X>,
         budget: usize,
     ) -> Result<(), crate::QuaminaError> {
-        let result = self.merge_into_main_arena(singleton.arena.clone(), singleton.start, budget);
-        if let Err(err) = result {
+        let standalone = self.main_arena.borrow().is_none();
+        if let Err(err) =
+            self.merge_into_main_arena(singleton.arena.clone(), singleton.start, budget)
+        {
             self.restore_singleton(singleton);
             return Err(err);
+        }
+        if standalone {
+            // Promoting a single exact value creates an unshared chain.
+            self.main_arena_shared_len.set(0);
         }
         Ok(())
     }
@@ -3958,10 +3967,15 @@ mod tests {
 
         let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
         let accepted_fm = vm.add_string_transitions_bulk(&accepted_refs, 0).unwrap();
-        let (old_start, old_len, old_transition_count) = {
+        let (old_start, old_len, old_bytes, old_transition_count) = {
             let main = vm.main_arena.borrow();
             let (arena, start) = main.as_ref().expect("main arena should exist");
-            (*start, arena.len(), vm.transition_map.borrow().len())
+            (
+                *start,
+                arena.len(),
+                arena.estimated_byte_size(),
+                vm.transition_map.borrow().len(),
+            )
         };
 
         let err = match vm.add_string_transition(&rejected, budget) {
@@ -3973,6 +3987,7 @@ mod tests {
         {
             let main = vm.main_arena.borrow();
             let (arena, start) = main.as_ref().expect("main arena should exist");
+            assert_eq!(arena.estimated_byte_size(), old_bytes);
             assert_eq!(*start, old_start, "live start must be restored");
             assert_eq!(arena.len(), old_len, "appended states must be removed");
         }
@@ -4319,10 +4334,15 @@ mod tests {
 
         let vm: MutableValueMatcher<String> = MutableValueMatcher::new();
         let accepted_fm = vm.add_suffix_transition(accepted_suffix, 0).unwrap();
-        let (old_start, old_len, old_transition_count) = {
+        let (old_start, old_len, old_bytes, old_transition_count) = {
             let suffix = vm.suffix_arena.borrow();
             let (arena, start) = suffix.as_ref().expect("suffix arena should exist");
-            (*start, arena.len(), vm.transition_map.borrow().len())
+            (
+                *start,
+                arena.len(),
+                arena.estimated_byte_size(),
+                vm.transition_map.borrow().len(),
+            )
         };
 
         let err = match vm.add_suffix_transition(&rejected_suffix, budget) {
@@ -4334,6 +4354,7 @@ mod tests {
         {
             let suffix = vm.suffix_arena.borrow();
             let (arena, start) = suffix.as_ref().expect("suffix arena should exist");
+            assert_eq!(arena.estimated_byte_size(), old_bytes);
             assert_eq!(*start, old_start, "suffix start must be restored");
             assert_eq!(
                 arena.len(),
@@ -4359,6 +4380,7 @@ mod tests {
                 .is_empty(),
             "rejected suffix pattern must not become visible"
         );
+        vm.add_suffix_transition("go", budget).unwrap();
     }
 
     #[test]
@@ -4489,7 +4511,10 @@ mod tests {
             probe.add_string_transition(&singleton_rejected, 0).unwrap();
             let main = probe.main_arena.borrow();
             let (arena, start) = main.as_ref().expect("main arena should exist");
-            clone_arena_subset(arena, *start).0.estimated_byte_size() - 1
+            arena
+                .estimated_byte_size()
+                .min(clone_arena_subset(arena, *start).0.estimated_byte_size())
+                - 1
         };
 
         let singleton_vm: MutableValueMatcher<String> = MutableValueMatcher::new();
