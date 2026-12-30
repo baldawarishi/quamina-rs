@@ -2801,30 +2801,152 @@ fn test_zero_states_panics() {
 // --- State Count Limit Tests ---
 
 #[test]
-fn test_state_limit_exceeded() {
-    // With a tiny state limit of 2, a pattern with 2 mixed-type fields
-    // each having 2 matchers would produce 4 states (2^2), exceeding the limit.
+fn test_mixed_matchers_do_not_multiply_states() {
     let mut q = QuaminaBuilder::<&str>::new()
-        .with_max_states_per_pattern(2)
+        .with_max_states_per_pattern(1)
         .build()
         .unwrap();
+    let object = |last: &str, other: &str| {
+        let fields: Vec<String> = (0..12)
+            .map(|i| format!(r#""f{i:02}": {}"#, if i == 11 { last } else { other }))
+            .collect();
+        format!("{{{}}}", fields.join(", "))
+    };
+    let mixed = r#"["bz", {"prefix": "b"}, {"suffix": "z"}]"#;
+    q.add_pattern("p", &object(mixed, mixed)).unwrap();
 
-    // Single field with mixed matchers: exact + prefix → 2 states (within limit)
-    let r1 = q.add_pattern("ok", r#"{"a": ["x", {"prefix": "y"}]}"#);
-    assert!(r1.is_ok(), "2 states should be within limit of 2");
+    assert_matches!(q, object(r#""bz""#, r#""bz""#), vec!["p"]);
+    assert_no_match!(q, object(r#""no""#, r#""bz""#));
+}
 
-    // Two fields with mixed matchers: 2 * 2 = 4 states (exceeds limit)
-    let r2 = q.add_pattern(
-        "bad",
-        r#"{"a": ["x", {"prefix": "y"}], "b": ["m", {"prefix": "n"}]}"#,
+#[test]
+fn test_mixed_matchers_do_not_leak_into_other_patterns() {
+    for other in [r#"{"prefix": "y"}"#, r#"{"regexp": "y(?!z).?"}"#] {
+        let patterns = [
+            ("mixed", format!(r#"{{"a": ["x", {other}], "b": ["1"]}}"#)),
+            ("exact", r#"{"a": ["x"], "b": ["2"]}"#.to_string()),
+            ("other", format!(r#"{{"a": [{other}], "b": ["3"]}}"#)),
+        ];
+        for first in 0..patterns.len() {
+            let mut q = Quamina::new();
+            for (id, pattern) in patterns.iter().cycle().skip(first).take(patterns.len()) {
+                q.add_pattern(*id, pattern).unwrap();
+            }
+            for (a, b, ids) in [
+                ("x", 1, vec!["mixed"]),
+                ("yy", 1, vec!["mixed"]),
+                ("x", 2, vec!["exact"]),
+                ("yy", 2, vec![]),
+                ("x", 3, vec![]),
+                ("yy", 3, vec!["other"]),
+            ] {
+                let event = format!(r#"{{"a": "{a}", "b": "{b}"}}"#);
+                let hits = q.matches_for_event(event.as_bytes()).unwrap();
+                assert_eq!(hits, ids, "{event}, {other}, {first}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_rejected_mixed_matchers_do_not_leak_into_other_patterns() {
+    let mut q = QuaminaBuilder::<&str>::new()
+        .with_arena_byte_budget(4_000)
+        .build()
+        .unwrap();
+    let over_budget = format!(
+        r#"{{"a": ["x", {{"wildcard": "{}*"}}], "b": ["1"]}}"#,
+        "w".repeat(60)
     );
-    assert!(r2.is_err(), "4 states should exceed limit of 2");
-    assert!(
-        r2.unwrap_err()
-            .to_string()
-            .contains("field-matcher state count"),
-        "error should mention state count"
-    );
+    assert_add_err!(q, "rejected", &over_budget);
+    assert_add_ok!(q, "p", r#"{"a": ["y", "z"], "b": ["2"]}"#);
+
+    assert_matches!(q, r#"{"a": "y", "b": "2"}"#, vec!["p"]);
+    assert_no_match!(q, r#"{"a": "x", "b": "2"}"#);
+    assert_no_match!(q, r#"{"a": "x", "b": "1"}"#);
+}
+
+const ALTERNATIVES: [&str; 20] = [
+    r#""a""#,
+    r#""b""#,
+    r#""bz""#,
+    r#""10.0.0.7""#,
+    "5",
+    "12",
+    "true",
+    "null",
+    r#"{"prefix": "b"}"#,
+    r#"{"suffix": "z"}"#,
+    r#"{"wildcard": "c*d"}"#,
+    r#"{"shellstyle": "*z"}"#,
+    r#"{"numeric": [">", 10, "<=", 20]}"#,
+    r#"{"numeric": ["<", 0]}"#,
+    r#"{"cidr": "10.0.0.0/24"}"#,
+    r#"{"equals-ignore-case": "BZ"}"#,
+    r#"{"anything-but": ["a", "b"]}"#,
+    r#"{"anything-but": [5, 7]}"#,
+    r#"{"regexp": "b.*|1[0-9.]+"}"#,
+    r#"{"regexp": "b(?!z).?"}"#,
+];
+const EVENT_VALUES: [&str; 13] = [
+    r#""a""#,
+    r#""b""#,
+    r#""bz""#,
+    r#""Bz""#,
+    r#""cxd""#,
+    r#""10.0.0.7""#,
+    r#""10.0.1.7""#,
+    "5",
+    "12",
+    "-3",
+    "15.5",
+    "true",
+    "null",
+];
+
+#[test]
+fn test_each_pair_of_mixed_matchers_equals_separate_patterns() {
+    let (pair_stride, event_stride) = if cfg!(miri) { (379, 56) } else { (1, 1) };
+
+    let pattern = |k: &str, v: &str| format!(r#"{{"items": {{"k": [{k}], "v": [{v}]}}}}"#);
+    let events: Vec<String> = EVENT_VALUES
+        .iter()
+        .flat_map(|k| {
+            EVENT_VALUES
+                .iter()
+                .map(move |v| format!(r#"{{"items": [{{"k": {k}, "v": {v}}}, {{"k": {v}}}]}}"#))
+        })
+        .collect();
+    let pairs = ALTERNATIVES.iter().flat_map(|a| {
+        ALTERNATIVES
+            .iter()
+            .filter(move |b| a != *b)
+            .map(move |b| (*a, *b))
+    });
+
+    for (a, b) in pairs.step_by(pair_stride) {
+        for mode in [
+            MatcherBuildMode::BuiltForComfort,
+            MatcherBuildMode::BuiltForSpeed,
+        ] {
+            let matcher_of = |pattern: String| {
+                let mut q = Quamina::new();
+                q.set_matcher_build_mode(mode);
+                q.add_pattern("p", &pattern).unwrap();
+                q
+            };
+            let mixed = matcher_of(pattern(&format!("{a}, {b}"), &format!("{b}, {a}")));
+            let separate = [(a, a), (a, b), (b, a), (b, b)].map(|(k, v)| matcher_of(pattern(k, v)));
+            for event in events.iter().step_by(event_stride) {
+                let is_match = |q: &Quamina<&str>| q.has_matches(event.as_bytes()).unwrap();
+                assert_eq!(
+                    is_match(&mixed),
+                    separate.iter().any(is_match),
+                    "{mode:?}, {a} and {b}, {event}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -3125,23 +3247,6 @@ fn test_builder_with_arena_byte_budget_is_applied() {
     assert!(
         r1.is_err() || r2.is_err(),
         "at least one pattern must be rejected with 1-byte arena budget"
-    );
-}
-
-/// Verify with_max_states_per_pattern is applied: default is 1024, setting
-/// to 1 means mixed-type fields should exceed the limit.
-#[test]
-fn test_builder_with_max_states_per_pattern_is_applied() {
-    let mut q = QuaminaBuilder::<&str>::new()
-        .with_max_states_per_pattern(1)
-        .build()
-        .unwrap();
-
-    // Mixed exact + prefix on one field → 2 states → exceeds limit of 1
-    let result = q.add_pattern("p", r#"{"a": ["x", {"prefix": "y"}]}"#);
-    assert!(
-        result.is_err(),
-        "mixed-type pattern must be rejected with max_states=1"
     );
 }
 
