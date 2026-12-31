@@ -876,7 +876,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             automaton
-                .add_pattern(id.clone(), &pattern_fields)
+                .replay_pattern(id.clone(), &pattern_fields)
                 .expect("pre-validated pattern should not fail on rebuild");
         }
 
@@ -1089,9 +1089,9 @@ impl<X: Clone + Eq + Hash + Send + Sync> Quamina<X> {
 
     /// Rebuild the automaton from only live patterns, reclaiming memory from soft-deleted patterns.
     ///
-    /// The live patterns are replayed in the order they were added, so the
-    /// rebuilt matcher is the one those [`add_pattern`](Self::add_pattern)
-    /// calls would have built on their own.
+    /// Replay keeps live patterns in insertion order. If a deletion changes
+    /// buffer growth, a previously accepted pattern can exceed the arena byte
+    /// budget during replay. The configured budget still applies to new adds.
     ///
     /// Returns the number of soft-deleted ids dropped. A rebuild also reclaims
     /// the definitions behind a delete whose id was added again afterwards, but

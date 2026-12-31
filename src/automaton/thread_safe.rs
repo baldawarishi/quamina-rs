@@ -32,8 +32,8 @@ use super::arena::{
     traverse_lazy_dfa,
 };
 use super::mutable_matcher::{
-    EventField, EventFieldRef, MultiConditionNfa, MutableFieldMatcher, MutableValueMatcher,
-    traverse_lookaround_arena,
+    EventField, EventFieldRef, InsertBudget, MultiConditionNfa, MutableFieldMatcher,
+    MutableValueMatcher, traverse_lookaround_arena,
 };
 use super::small_table::{FieldMatcher, NfaBuffers, TL_MATCH_BUFS};
 use crate::MatcherBuildMode;
@@ -792,10 +792,32 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         x: X,
         pattern_fields: &[(String, Vec<crate::json::Matcher>)],
     ) -> Result<(), crate::QuaminaError> {
-        // Acquire build lock
-        let build_state = self.build_lock.lock();
+        self.add_pattern_with_budget(
+            x,
+            pattern_fields,
+            InsertBudget::Enforce(self.arena_byte_budget),
+        )
+    }
 
-        let budget = self.arena_byte_budget;
+    pub(crate) fn replay_pattern(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+    ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_with_budget(
+            x,
+            pattern_fields,
+            InsertBudget::Replay(self.arena_byte_budget),
+        )
+    }
+
+    fn add_pattern_with_budget(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+        budget: InsertBudget,
+    ) -> Result<(), crate::QuaminaError> {
+        let build_state = self.build_lock.lock();
 
         // Sort fields lexically by path (like Go)
         let mut sorted_fields: Vec<_> = pattern_fields.to_vec();
@@ -823,7 +845,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
                         next_states.push(next);
                     }
                     _ => {
-                        let nexts = state.add_transition(path, matchers, budget)?;
+                        let nexts = state.add_transition_with_budget(path, matchers, budget)?;
                         next_states.extend(nexts);
                     }
                 }

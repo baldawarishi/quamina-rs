@@ -2748,6 +2748,51 @@ fn test_clone_preserves_arena_budget() {
     );
 }
 
+// Deleting the first value changes which singleton is promoted during replay.
+// The surviving patterns can then need more capacity than the original set.
+#[test]
+fn test_replay_after_deletion_under_tight_budget() {
+    let matches = |q: &Quamina<&'static str>| {
+        [
+            r#"{"x":"a"}"#,
+            r#"{"x":"ab"}"#,
+            r#"{"x":"abc"}"#,
+            r#"{"x":"ba"}"#,
+        ]
+        .map(|event| {
+            let mut ids = q.matches_for_event(event.as_bytes()).unwrap();
+            ids.sort_unstable();
+            ids
+        })
+    };
+
+    for (budget, first, second) in [
+        (1792, r#"{"x":["ab"]}"#, r#"{"x":["abc"]}"#),
+        (1024, r#"{"x":["a"]}"#, r#"{"x":[{"suffix":"a"}]}"#),
+    ] {
+        let mut q = QuaminaBuilder::new()
+            .with_arena_byte_budget(budget)
+            .build()
+            .unwrap();
+        assert_add_ok!(q, "deleted", first);
+        assert_add_ok!(q, "second", second);
+        assert_add_ok!(q, "exact", r#"{"x":["a"]}"#);
+        q.delete_patterns(&"deleted").unwrap();
+
+        let before = matches(&q);
+        let mut cloned = q.clone();
+        assert_eq!(q.rebuild(), 1);
+        for matcher in [&mut cloned, &mut q] {
+            assert_eq!(matches(matcher), before);
+            assert_add_err!(
+                matcher,
+                "large",
+                r#"{"y":[{"prefix":"abcdefghijklmnopqrstuvwxyz"}]}"#
+            );
+        }
+    }
+}
+
 /// Errors must return the PatternTooComplex variant specifically.
 #[test]
 fn test_errors_return_pattern_too_complex_variant() {
