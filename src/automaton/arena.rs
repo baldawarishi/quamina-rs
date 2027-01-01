@@ -1653,6 +1653,8 @@ impl NfaBuffers {
         self.seen_transitions.clear();
     }
 
+    // Keep the hash-set work out of the common single-destination path.
+    #[inline(never)]
     pub(super) fn dedup_states<T, U>(&mut self, states: &mut Vec<T>, ptr: fn(&T) -> *const U) {
         self.seen_transitions.clear();
         states.retain(|state| self.seen_transitions.insert(ptr(state) as usize));
