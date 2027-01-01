@@ -2758,6 +2758,7 @@ fn test_replay_after_deletion_under_tight_budget() {
             r#"{"x":"ab"}"#,
             r#"{"x":"abc"}"#,
             r#"{"x":"ba"}"#,
+            r#"{"x":5.02}"#,
         ]
         .map(|event| {
             let mut ids = q.matches_for_event(event.as_bytes()).unwrap();
@@ -2768,6 +2769,7 @@ fn test_replay_after_deletion_under_tight_budget() {
 
     for (budget, first, second) in [
         (1792, r#"{"x":["ab"]}"#, r#"{"x":["abc"]}"#),
+        (4096, r#"{"x":["abc"]}"#, r#"{"x":["a",5.02]}"#),
         (1024, r#"{"x":["a"]}"#, r#"{"x":[{"suffix":"a"}]}"#),
     ] {
         let mut q = QuaminaBuilder::new()
@@ -3018,6 +3020,24 @@ fn test_mixed_matchers_do_not_multiply_states() {
 }
 
 #[test]
+fn mixed_lookaround_keeps_the_exact_singleton_under_a_tight_budget() {
+    // The exact value alone would require a larger arena than the budget.
+    let exact = format!(r#""{}""#, "x".repeat(100));
+    let lookaround = r#"{"regexp":"y(?!z).?"}"#;
+    for (first, second) in [(exact.as_str(), lookaround), (lookaround, exact.as_str())] {
+        let mut q = QuaminaBuilder::new()
+            .with_arena_byte_budget(4_000)
+            .build()
+            .unwrap();
+        q.add_pattern("p", &format!(r#"{{"a":[{first},{second}]}}"#))
+            .unwrap();
+        assert_matches!(q, format!(r#"{{"a":{exact}}}"#), vec!["p"]);
+        assert_matches!(q, r#"{"a":"yy"}"#, vec!["p"]);
+        assert_no_match!(q, r#"{"a":"yz"}"#);
+    }
+}
+
+#[test]
 fn test_mixed_matchers_do_not_leak_into_other_patterns() {
     for other in [r#"{"prefix": "y"}"#, r#"{"regexp": "y(?!z).?"}"#] {
         let patterns = [
@@ -3044,6 +3064,22 @@ fn test_mixed_matchers_do_not_leak_into_other_patterns() {
             }
         }
     }
+}
+
+#[test]
+fn rejected_mixed_group_preserves_an_existing_exact_singleton() {
+    let mut q = QuaminaBuilder::new()
+        .with_arena_byte_budget(4_000)
+        .build()
+        .unwrap();
+    let x = "x".repeat(100);
+    let exact = format!(r#"{{"a":["{x}"]}}"#);
+    let mixed = format!(r#"{{"a":["{x}",{{"prefix":"y"}}]}}"#);
+    assert_add_ok!(q, "first", &exact);
+    assert_add_err!(q, "mixed", &mixed);
+    assert_add_ok!(q, "second", &exact);
+    assert_matches!(q, format!(r#"{{"a":"{x}"}}"#), vec!["first", "second"]);
+    assert_no_match!(q, r#"{"a":"yy"}"#);
 }
 
 #[test]

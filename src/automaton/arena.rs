@@ -1653,9 +1653,9 @@ impl NfaBuffers {
         self.seen_transitions.clear();
     }
 
-    pub fn dedup_states<T>(&mut self, states: &mut Vec<Arc<T>>) {
+    pub(super) fn dedup_states<T, U>(&mut self, states: &mut Vec<T>, ptr: fn(&T) -> *const U) {
         self.seen_transitions.clear();
-        states.retain(|state| self.seen_transitions.insert(Arc::as_ptr(state) as usize));
+        states.retain(|state| self.seen_transitions.insert(ptr(state) as usize));
     }
 }
 

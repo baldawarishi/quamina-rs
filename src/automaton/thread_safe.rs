@@ -547,7 +547,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
         if self.has_alternatives
             && let Transitions::Many(states) = &mut result
         {
-            bufs.arena_bufs.dedup_states(states);
+            bufs.arena_bufs.dedup_states(states, Arc::as_ptr);
         }
         result
     }
@@ -883,8 +883,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
 
             if next_states.len() > self.max_states_per_pattern {
                 return Err(crate::QuaminaError::PatternTooComplex(format!(
-                    "field-matcher state count {} exceeds maximum of {} \
-                     (pattern has too many mixed-type matchers across fields)",
+                    "field-matcher state count {} exceeds maximum of {}",
                     next_states.len(),
                     self.max_states_per_pattern
                 )));
@@ -1547,6 +1546,32 @@ impl<X: Clone + Eq + std::hash::Hash> ValueMatcher<X> {
 mod tests {
     use super::*;
     use crate::json::Matcher;
+
+    #[test]
+    fn overlapping_alternatives_visit_each_destination_once() {
+        let matcher = ThreadSafeCoreMatcher::new();
+        let alternatives = vec![
+            Matcher::Exact(r#""bz""#.into()),
+            Matcher::Prefix("b".into()),
+            Matcher::Suffix("z".into()),
+        ];
+        let mut bufs = NfaBuffers::new();
+        for count in 1..=2 {
+            matcher
+                .add_pattern(count, &[("x".into(), alternatives.clone())])
+                .unwrap();
+            let mutable = matcher
+                .build_lock
+                .lock()
+                .root
+                .transition_on("x", br#""bz""#, false, &mut bufs);
+            assert_eq!(mutable.len(), count);
+            let frozen = matcher
+                .frozen_root()
+                .transition_on("x", br#""bz""#, false, &mut bufs);
+            assert_eq!(frozen.iter().count(), count);
+        }
+    }
 
     #[test]
     fn test_should_q_encode_truth_table() {

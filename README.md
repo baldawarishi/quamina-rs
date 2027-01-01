@@ -36,7 +36,7 @@ Use the [playground](https://baldawarishi.github.io/quamina-rs/) to test pattern
 - Supports exact values, prefixes, suffixes, wildcards, regular expressions, numeric ranges, and IP address ranges.
 - Shares matching work across patterns.
 - Runs matches in parallel when threads share a `Quamina` instance.
-- Limits pattern depth, field count, state count, and memory use.
+- Limits pattern depth, field count, and memory use.
 
 ## Quick start
 
@@ -258,7 +258,6 @@ let q = QuaminaBuilder::<String>::new()
     .with_max_pattern_depth(128)
     .with_max_fields_per_pattern(64)
     .with_arena_byte_budget(5 * 1024 * 1024)
-    .with_max_states_per_pattern(512)
     .build()?;
 ```
 
@@ -415,9 +414,10 @@ Quamina limits pattern complexity to control memory use and processing time:
 | Max nesting depth | 10000 | `with_max_pattern_depth` |
 | Max fields per pattern | 256 | `with_max_fields_per_pattern` |
 | Arena byte budget | 10 MB | `with_arena_byte_budget` |
-| Max states per pattern | 1024 | `with_max_states_per_pattern` |
 
 Quamina returns `QuaminaError::PatternTooComplex` when a pattern exceeds a limit. The default limits support typical patterns. Use the builder methods to change them for your workload.
+
+`with_max_states_per_pattern` remains available for compatibility. Each field’s alternatives share one next state, so any positive setting has the same effect.
 
 Other limits:
 

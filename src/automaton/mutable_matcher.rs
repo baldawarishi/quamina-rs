@@ -304,6 +304,8 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     pub(crate) singleton_match: RefCell<Option<Vec<u8>>>,
     /// Transition for singleton match
     pub(crate) singleton_transition: RefCell<Option<Rc<MutableFieldMatcher<X>>>>,
+    /// Whether the current singleton belongs to a mixed group.
+    singleton_shared: Cell<bool>,
     /// Whether this matcher has numeric patterns (for Q-number conversion)
     pub(crate) has_numbers: Cell<bool>,
     /// The next state of each matcher that `add_alternatives` adds, while it runs
@@ -373,6 +375,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         Self {
             singleton_match: RefCell::new(None),
             singleton_transition: RefCell::new(None),
+            singleton_shared: Cell::new(false),
             has_numbers: Cell::new(false),
             shared_next: RefCell::new(None),
             has_alternatives: Cell::new(false),
@@ -851,11 +854,10 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let singleton = self.singleton_match.borrow();
         let singleton_trans = self.singleton_transition.borrow();
 
-        let next_is_shared = self.shared_next.borrow().is_some();
+        let adding_alternatives = self.shared_next.borrow().is_some();
 
-        // Check if virgin state (no singleton, no main_arena, no suffix_arena)
-        let is_virgin = !next_is_shared
-            && singleton.is_none()
+        // Lookaround automata can coexist with a singleton.
+        let is_virgin = singleton.is_none()
             && self.main_arena.borrow().is_none()
             && self.suffix_arena.borrow().is_none()
             && self.cidr_trie.borrow().is_empty();
@@ -865,14 +867,17 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             drop(singleton);
             drop(singleton_trans);
 
-            let next_fm = Rc::new(MutableFieldMatcher::new());
+            let next_fm = self.shared_or_new_next();
+            self.singleton_shared.set(adding_alternatives);
             *self.singleton_match.borrow_mut() = Some(val.to_vec());
             *self.singleton_transition.borrow_mut() = Some(next_fm.clone());
             return Ok(next_fm);
         }
 
-        // Check if singleton matches
-        if !next_is_shared
+        // A mixed group may reach this singleton's continuation via another
+        // operator. Reusing it for a later exact would leak that pattern.
+        if !adding_alternatives
+            && !self.singleton_shared.get()
             && let Some(ref existing) = *singleton
             && existing == val
         {
@@ -1287,7 +1292,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         &self,
         value: &[u8],
         is_number: bool,
-        _bufs: &mut NfaBuffers,
+        bufs: &mut NfaBuffers,
     ) -> Vec<Rc<MutableFieldMatcher<X>>> {
         // Singleton fast path: when no multi-condition NFAs coexist with the singleton,
         // we can short-circuit without touching transition_map.
@@ -1329,6 +1334,11 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         }
 
         self.collect_multi_condition_transitions(value_to_match, &transition_map, &mut result);
+        if self.has_alternatives.get()
+            && let [_, _, ..] = result.as_slice()
+        {
+            bufs.arena_bufs.dedup_states(&mut result, Rc::as_ptr);
+        }
 
         result
     }
