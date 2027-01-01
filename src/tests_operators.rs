@@ -83,7 +83,7 @@ fn test_suffix() {
 }
 
 #[test]
-fn test_suffix_does_not_match_a_number_beside_a_numeric_pattern() {
+fn test_suffix_ignores_encoded_numbers() {
     let mut q = Quamina::new();
     q.add_pattern("suffix", r#"{"x": [{"suffix": "z"}]}"#)
         .unwrap();
@@ -1104,7 +1104,7 @@ fn test_cidr_ipv4_basic() {
     assert_no_match!(q, r#"{"sourceIP": "10.0.1.1"}"#, "10.0.1.1 NOT in /24");
 }
 
-// MIRI SKIP RATIONALE: Even a single CIDR /8 pattern + match takes ~160s under Miri.
+// MIRI SKIP RATIONALE: the unit tests in the cidr module build and walk the same trie.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_cidr_miri_lightweight() {
@@ -1181,8 +1181,7 @@ fn test_cidr_ipv4_prefix_mask_boundary() {
     );
 }
 
-// MIRI SKIP RATIONALE: Each CIDR pattern builds a large automaton; 3 patterns takes ~135s
-// under Miri. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
+// MIRI SKIP RATIONALE: many matches. Coverage: test_cidr_ipv4_prefix_mask_boundary exercises the same mask
 // arithmetic with a /32 (single IP) which is fast under Miri.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -1296,6 +1295,52 @@ fn test_cidr_ipv6_partial_range_not_treated_as_full_wildcard() {
         q,
         r#"{"ip": "0:0:0:ff:0:0:0:0"}"#,
         "0x00ff is outside /60 [0,15]"
+    );
+}
+
+/// Each valid form of an event address matches (#286).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_cidr_ipv6_event_address_forms() {
+    let q = q!("p1" => r#"{"ip": [{"cidr": "2001:db8::/32"}]}"#);
+    for ip in [
+        "2001:db8::1",
+        "2001:0db8:0:0:0:0:0:1",
+        "2001:DB8:0:0:0:0:0:1",
+        "2001:db8:0:0:0:0:0:1",
+        "2001:db8::",
+        "2001:db8::192.0.2.1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_matches!(q, &event, vec!["p1"], &format!("{ip} is in 2001:db8::/32"));
+    }
+    for ip in [
+        "2001:db9::1",
+        "2001:db8:::1",
+        "2001:db8::1::",
+        "2001:00db8::1",
+    ] {
+        let event = format!(r#"{{"ip": "{ip}"}}"#);
+        assert_no_match!(q, &event, &format!("{ip} must not match 2001:db8::/32"));
+    }
+
+    let q = q!("p1" => r#"{"ip": [{"cidr": "::ffff:a00:0/104"}]}"#);
+    assert_matches!(
+        q,
+        r#"{"ip": "::ffff:10.1.2.3"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written with a dotted tail must match"
+    );
+    assert_matches!(
+        q,
+        r#"{"ip": "::FFFF:a01:203"}"#,
+        vec!["p1"],
+        "an IPv4-mapped address written in hex must match"
+    );
+    assert_no_match!(
+        q,
+        r#"{"ip": "::ffff:11.1.2.3"}"#,
+        "an IPv4-mapped address outside the range must not match"
     );
 }
 
@@ -3783,8 +3828,7 @@ fn test_cidr_ipv6_shorthand() {
     );
 }
 
-// MIRI SKIP RATIONALE: CIDR pattern construction + matching against non-IP values takes ~151s
-// under Miri. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
+// MIRI SKIP RATIONALE: many full matches. Coverage: test_cidr_non_ip_values_miri_friendly exercises the same non-IP
 // rejection logic using the cidr_invalid_patterns path which avoids full automaton traversal.
 #[test]
 #[cfg_attr(miri, ignore)]
@@ -3814,29 +3858,39 @@ fn test_cidr_with_other_matchers() {
     let q = q!(
         "internal" => r#"{"sourceIP": [{"cidr": "10.0.0.0/8"}]}"#,
         "specific" => r#"{"sourceIP": ["10.0.0.1"]}"#,
+        "suffix"   => r#"{"sourceIP": [{"suffix": ".1"}]}"#,
         "status"   => r#"{"status": ["active"]}"#
     );
 
-    // Event matching CIDR, exact, and status
-    assert_has_match!(
+    let mut matches = q
+        .matches_for_event(br#"{"sourceIP": "10.0.0.1", "status": "active"}"#)
+        .unwrap();
+    matches.sort_unstable();
+    assert_eq!(matches, ["internal", "specific", "status", "suffix"]);
+    assert_matches!(
         q,
-        r#"{"sourceIP": "10.0.0.1", "status": "active"}"#,
-        "internal"
+        r#"{"sourceIP": "10.0.0.2"}"#,
+        vec!["internal"],
+        "CIDR alone"
     );
-    assert_has_match!(
-        q,
-        r#"{"sourceIP": "10.0.0.1", "status": "active"}"#,
-        "specific"
-    );
-    assert_has_match!(
-        q,
-        r#"{"sourceIP": "10.0.0.1", "status": "active"}"#,
-        "status"
-    );
+}
 
-    // Event matching only CIDR
-    assert_has_match!(q, r#"{"sourceIP": "10.0.0.2"}"#, "internal");
-    assert_no_has_match!(q, r#"{"sourceIP": "10.0.0.2"}"#, "specific");
+#[test]
+fn test_cidr_shares_paths_and_counts_frozen_states() {
+    let q = q!("a" => r#"{"ip":[{"cidr":"10.0.0.0/8"}]}"#);
+    // Root, family and two nibbles. No expansion of the host bits.
+    assert_eq!(q.arena_stats().state_count, 4);
+    let stats = q.matcher_stats();
+    assert_eq!(stats.states, 4);
+    assert!(stats.bytes > 0);
+    let nested = q!(
+        "a" => r#"{"ip":[{"cidr":"10.0.0.0/8"}]}"#,
+        "b" => r#"{"ip":[{"cidr":"10.16.0.0/12"}]}"#
+    );
+    assert_eq!(nested.matcher_stats().states, 5);
+    let mut matches = nested.matches_for_event(br#"{"ip":"10.17.0.1"}"#).unwrap();
+    matches.sort_unstable();
+    assert_eq!(matches, ["a", "b"]);
 }
 
 #[test]
