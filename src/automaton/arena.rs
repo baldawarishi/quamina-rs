@@ -1652,6 +1652,11 @@ impl NfaBuffers {
         self.transitions.clear();
         self.seen_transitions.clear();
     }
+
+    pub fn dedup_states<T>(&mut self, states: &mut Vec<Arc<T>>) {
+        self.seen_transitions.clear();
+        states.retain(|state| self.seen_transitions.insert(Arc::as_ptr(state) as usize));
+    }
 }
 
 /// Value terminator (same as in small_table)

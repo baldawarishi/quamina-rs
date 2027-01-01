@@ -10,6 +10,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 
 ### Changed
 - Synced Go upstream through e824611
+- The matchers of one field, like `["a", {"prefix": "b"}]`, share one next state. K fields with N mixed matchers each do not make N^K states. Patterns do not reach `max_states_per_pattern` (#318)
 
 ### Fixed
 - IPv6 CIDR rules match equivalent event addresses, including compressed and uppercase forms (#286)
