@@ -1,6 +1,7 @@
 //! Minimal JSON parser for flattening events and patterns
 
 use crate::QuaminaError;
+use crate::flatten_json::{UnicodeEscapeError, decode_unicode_escape};
 use crate::regexp::{
     LookaroundType, QuantifiedAtom, RegexpBranch, RegexpRoot, collect_lookarounds, concat_roots,
     expand_word_boundaries, fixed_length, has_top_level_lookaround, has_word_boundary,
@@ -1149,30 +1150,18 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                         'u' => {
-                            self.advance(); // skip 'u'
-                            let code_point = self.parse_unicode_escape()?;
-                            // Check for UTF-16 surrogate pair
-                            if (0xD800..=0xDBFF).contains(&code_point) {
-                                // High surrogate - expect low surrogate
-                                if self.peek() == Some('\\') {
-                                    self.advance();
-                                    if self.peek() == Some('u') {
-                                        self.advance();
-                                        let low = self.parse_unicode_escape()?;
-                                        if (0xDC00..=0xDFFF).contains(&low) {
-                                            // Decode surrogate pair
-                                            let full = 0x10000
-                                                + ((code_point - 0xD800) << 10)
-                                                + (low - 0xDC00);
-                                            if let Some(ch) = char::from_u32(full) {
-                                                result.push(ch);
-                                            }
-                                        }
+                            self.advance();
+                            let ch = decode_unicode_escape(self.input.as_bytes(), &mut self.pos)
+                                .map_err(|err| match err {
+                                    UnicodeEscapeError::Truncated
+                                    | UnicodeEscapeError::InvalidHex => {
+                                        QuaminaError::InvalidJson("invalid unicode escape".into())
                                     }
-                                }
-                            } else if let Some(ch) = char::from_u32(code_point) {
-                                result.push(ch);
-                            }
+                                    UnicodeEscapeError::UnpairedSurrogate => {
+                                        QuaminaError::InvalidUtf8
+                                    }
+                                })?;
+                            result.push(ch);
                         }
                         other => {
                             // Per JSON spec only `" \ / b f n r t u` are valid
@@ -1195,19 +1184,6 @@ impl<'a> Parser<'a> {
         }
         self.expect('"')?;
         Ok(result)
-    }
-
-    fn parse_unicode_escape(&mut self) -> Result<u32, QuaminaError> {
-        let mut value = 0u32;
-        for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|c| c.to_digit(16))
-                .ok_or_else(|| QuaminaError::InvalidJson("invalid unicode escape".into()))?;
-            value = value * 16 + digit;
-            self.advance();
-        }
-        Ok(value)
     }
 
     fn parse_number(&mut self) -> Result<Value, QuaminaError> {
@@ -1318,5 +1294,17 @@ mod tests {
             matches!(err, QuaminaError::InvalidPattern(ref msg) if msg.contains("\\z")),
             "expected InvalidPattern containing `\\z`, got {err:?}",
         );
+    }
+
+    #[test]
+    fn parse_string_rejects_malformed_unicode_escapes() {
+        for input in [r#""\u00"#, r#""\u00""#, r#""\u00GG""#, r#""\ud83d\u123x""#] {
+            let mut parser = Parser::new(input, 1);
+            let err = parser.parse_string().unwrap_err();
+            assert!(
+                matches!(err, QuaminaError::InvalidJson(_)),
+                "expected InvalidJson for {input}, got {err:?}",
+            );
+        }
     }
 }
