@@ -1150,7 +1150,7 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                         'u' => {
-                            self.advance(); // skip 'u'
+                            self.advance();
                             let ch = decode_unicode_escape(self.input.as_bytes(), &mut self.pos)
                                 .map_err(|err| match err {
                                     UnicodeEscapeError::Truncated
@@ -1294,61 +1294,6 @@ mod tests {
             matches!(err, QuaminaError::InvalidPattern(ref msg) if msg.contains("\\z")),
             "expected InvalidPattern containing `\\z`, got {err:?}",
         );
-    }
-
-    #[test]
-    fn parse_string_rejects_unpaired_surrogates() {
-        for input in [
-            r#""\ud800""#,
-            r#""\udbff""#,
-            r#""\ud800abc""#,
-            r#""\ud800\u0041""#,
-            r#""\ud800\ud800""#,
-            r#""\ud800\udbff""#,
-            r#""\ud800\ue000""#,
-            r#""\ud800\n""#,
-            r#""\ud800\u""#,
-            r#""\udc00""#,
-            r#""\udfff""#,
-            r#""\udead""#,
-            r#""\udc00\ud800""#,
-        ] {
-            let mut parser = Parser::new(input, 1);
-            let err = parser.parse_string().unwrap_err();
-            assert!(
-                matches!(err, QuaminaError::InvalidUtf8),
-                "expected InvalidUtf8 for {input}, got {err:?}",
-            );
-        }
-
-        // Verify lone high surrogate does not over-consume trailing characters or escapes.
-        for input in [r#""\ud800\n""#, r#""\ud800abc""#] {
-            let mut parser = Parser::new(input, 1);
-            assert!(matches!(
-                parser.parse_string(),
-                Err(QuaminaError::InvalidUtf8)
-            ));
-            assert_eq!(parser.pos, 7, "should stop right after \\ud800 in {input}");
-        }
-    }
-
-    #[test]
-    fn parse_string_decodes_surrogate_pairs_and_bmp_boundaries() {
-        for (input, expected) in [
-            (r#""\ud83d\ude00""#, "😀"),
-            (r#""a\ud83d\ude00b""#, "a😀b"),
-            (r#""\uD800\uDC00""#, "\u{10000}"),
-            (r#""\uDBFF\uDFFF""#, "\u{10FFFF}"),
-            (r#""\uD7FF\uE000""#, "\u{D7FF}\u{E000}"),
-            (r#""\u0041\u0042""#, "AB"),
-        ] {
-            let mut parser = Parser::new(input, 1);
-            assert_eq!(
-                parser.parse_string().unwrap(),
-                expected,
-                "failed to decode {input}",
-            );
-        }
     }
 
     #[test]

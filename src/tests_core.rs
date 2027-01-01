@@ -4999,15 +4999,17 @@ fn test_lone_surrogate_escape_in_a_matched_string_is_rejected() {
 
 #[test]
 fn test_lone_surrogate_escape_in_pattern_is_rejected() {
-    // Unpaired UTF-16 surrogates fail in events with InvalidUtf8, so patterns
-    // containing them could never match; add_pattern must reject them the same way.
     for escaped in [
+        r"x\udc00y",
         r"\ud800",
         r"\udbff",
         r"\ud800abc",
         r"\ud800\u0041",
         r"\ud800\n",
         r"\ud800\ud800",
+        r"\ud800\udbff",
+        r"\ud800\ue000",
+        r"\udead",
         r"\udc00",
         r"\udfff",
         r"\udc00\ud800",
@@ -5043,6 +5045,8 @@ fn test_valid_surrogate_pair_in_pattern_matches_event() {
     let mut q = Quamina::new();
     q.add_pattern("emoji", r#"{"a": ["\ud83d\ude00"]}"#)
         .unwrap();
+    q.add_pattern("text", r#"{"a": ["a\ud83d\ude00b"]}"#)
+        .unwrap();
     q.add_pattern("min", r#"{"b": ["\uD800\uDC00"]}"#).unwrap();
     q.add_pattern("max", r#"{"c": ["\uDBFF\uDFFF"]}"#).unwrap();
     q.add_pattern("key", r#"{"\ud83d\ude00": ["ok"]}"#).unwrap();
@@ -5051,6 +5055,7 @@ fn test_valid_surrogate_pair_in_pattern_matches_event() {
 
     assert_has_match!(q, r#"{"a": "😀"}"#, "emoji");
     assert_has_match!(q, r#"{"a": "\ud83d\ude00"}"#, "emoji");
+    assert_has_match!(q, r#"{"a": "a😀b"}"#, "text");
     assert_no_match!(q, r#"{"a": "😁"}"#);
 
     assert_has_match!(q, "{\"b\": \"\u{10000}\"}", "min");
