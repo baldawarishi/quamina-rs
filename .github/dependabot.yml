@@ -20,3 +20,7 @@ updates:
       default-days: 7
     commit-message:
       prefix: "ci"
+    groups:
+      codeql-actions:
+        patterns:
+          - "github/codeql-action/*"

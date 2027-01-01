@@ -473,6 +473,18 @@ fn bench_prefix_patterns(c: &mut Criterion) {
     c.bench_function("100_prefix_patterns", |b| {
         b.iter(|| q.matches_for_event(black_box(event)).unwrap());
     });
+    for (name, miss) in [
+        (
+            "100_prefix_early_miss",
+            br#"{"path": "/xyz/v50/users/123"}"#,
+        ),
+        ("100_prefix_late_miss", br#"{"path": "/api/v50/userr/123"}"#),
+    ] {
+        assert_eq!(q.matches_for_event(miss).unwrap(), Vec::<String>::new());
+        c.bench_function(name, |b| {
+            b.iter(|| q.matches_for_event(black_box(miss)).unwrap());
+        });
+    }
 }
 
 /// Anything-but patterns benchmark

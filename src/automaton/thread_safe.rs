@@ -31,9 +31,10 @@ use super::arena::{
     make_string_arena_fa, traverse_arena_dfa, traverse_arena_dfa_backward, traverse_arena_nfa,
     traverse_lazy_dfa,
 };
+use super::cidr::CidrTrie;
 use super::mutable_matcher::{
-    EventField, EventFieldRef, MultiConditionNfa, MutableFieldMatcher, MutableValueMatcher,
-    traverse_lookaround_arena,
+    EventField, EventFieldRef, InsertBudget, MultiConditionNfa, MutableFieldMatcher,
+    MutableValueMatcher, traverse_lookaround_arena,
 };
 use super::small_table::{FieldMatcher, NfaBuffers, TL_MATCH_BUFS};
 use crate::MatcherBuildMode;
@@ -327,8 +328,13 @@ pub struct FrozenValueMatcher<X: Clone + Eq + Hash> {
     /// Protected by a Mutex since lazy DFA states are built on-demand during matching.
     /// Boxed to keep FrozenValueMatcher small (208 bytes inline → 8 byte pointer).
     lazy_dfa: Option<Box<Mutex<LazyDfa>>>,
-    /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
+    auxiliary_arenas: Option<Box<FrozenAuxiliaryArenas>>,
+}
+
+/// Suffix and CIDR share one presence check in the ordinary matching path.
+struct FrozenAuxiliaryArenas {
     suffix_arena: Option<(StateArena, StateId)>,
+    cidr_trie: CidrTrie,
 }
 
 // SAFETY: All fields are Send+Sync when X is, except `multi_condition_nfas` which contains
@@ -350,7 +356,30 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             main_arena: None,
             main_arena_is_nfa: false,
             lazy_dfa: None,
-            suffix_arena: None,
+            auxiliary_arenas: None,
+        }
+    }
+
+    // Keep IP parsing and backward traversal out of the ordinary DFA loop.
+    #[inline(never)]
+    fn collect_auxiliary_transitions(
+        &self,
+        arenas: &FrozenAuxiliaryArenas,
+        value: &[u8],
+        bufs: &mut NfaBuffers,
+        result: &mut Transitions<Arc<FrozenFieldMatcher<X>>>,
+    ) {
+        let transitions = &mut bufs.arena_bufs.transitions;
+        transitions.clear();
+        if let Some((arena, start)) = &arenas.suffix_arena {
+            traverse_arena_dfa_backward(arena, *start, value, transitions);
+        }
+
+        arenas.cidr_trie.collect_transitions(value, transitions);
+        for &ptr in transitions.iter() {
+            if let Some(fm) = self.transition_map.get(&ptr) {
+                result.push(fm.clone());
+            }
         }
     }
 
@@ -407,7 +436,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             None => value,
         };
 
-        // When singleton is active, main_arena and suffix_arena are empty — skip them.
+        // When singleton is active, the arenas are empty — skip them.
         if !has_singleton {
             // Traverse main_arena (unified arena for all pattern types)
             if let Some((ref arena, start)) = self.main_arena {
@@ -444,21 +473,8 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
                 }
             }
 
-            // Traverse suffix_arena backward (right-to-left DFA for suffix patterns)
-            if let Some((ref arena, start)) = self.suffix_arena {
-                bufs.arena_bufs.transitions.clear();
-                traverse_arena_dfa_backward(
-                    arena,
-                    start,
-                    value_to_match,
-                    &mut bufs.arena_bufs.transitions,
-                );
-
-                for &ptr in &bufs.arena_bufs.transitions {
-                    if let Some(frozen_fm) = self.transition_map.get(&ptr) {
-                        result.push(frozen_fm.clone());
-                    }
-                }
+            if let Some(arenas) = &self.auxiliary_arenas {
+                self.collect_auxiliary_transitions(arenas, value_to_match, bufs, &mut result);
             }
         }
 
@@ -682,8 +698,14 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             if let Some((ref arena, _)) = vm.main_arena {
                 arena.accumulate_matcher_stats(&mut stats);
             }
-            if let Some((ref arena, _)) = vm.suffix_arena {
-                arena.accumulate_matcher_stats(&mut stats);
+            if let Some(arenas) = &vm.auxiliary_arenas {
+                if let Some((arena, _)) = &arenas.suffix_arena {
+                    arena.accumulate_matcher_stats(&mut stats);
+                }
+                arenas
+                    .cidr_trie
+                    .arena()
+                    .accumulate_matcher_stats(&mut stats);
             }
             for mc in &vm.multi_condition_nfas {
                 mc.primary_arena.accumulate_matcher_stats(&mut stats);
@@ -792,10 +814,32 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         x: X,
         pattern_fields: &[(String, Vec<crate::json::Matcher>)],
     ) -> Result<(), crate::QuaminaError> {
-        // Acquire build lock
-        let build_state = self.build_lock.lock();
+        self.add_pattern_with_budget(
+            x,
+            pattern_fields,
+            InsertBudget::Enforce(self.arena_byte_budget),
+        )
+    }
 
-        let budget = self.arena_byte_budget;
+    pub(crate) fn replay_pattern(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+    ) -> Result<(), crate::QuaminaError> {
+        self.add_pattern_with_budget(
+            x,
+            pattern_fields,
+            InsertBudget::Replay(self.arena_byte_budget),
+        )
+    }
+
+    fn add_pattern_with_budget(
+        &self,
+        x: X,
+        pattern_fields: &[(String, Vec<crate::json::Matcher>)],
+        budget: InsertBudget,
+    ) -> Result<(), crate::QuaminaError> {
+        let build_state = self.build_lock.lock();
 
         // Sort fields lexically by path (like Go)
         let mut sorted_fields: Vec<_> = pattern_fields.to_vec();
@@ -823,7 +867,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
                         next_states.push(next);
                     }
                     _ => {
-                        let nexts = state.add_transition(path, matchers, budget)?;
+                        let nexts = state.add_transition_with_budget(path, matchers, budget)?;
                         next_states.extend(nexts);
                     }
                 }
@@ -855,7 +899,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
     /// Collect aggregate arena statistics from all frozen value matchers.
     ///
     /// Ensures the frozen snapshot is up-to-date, then walks the frozen tree
-    /// summing stats from every arena (main + suffix + multi-condition).
+    /// summing stats from every arena (main + suffix + CIDR + multi-condition).
     pub fn arena_stats(&self) -> ArenaStats {
         self.ensure_frozen();
         let root = self.root.load();
@@ -900,8 +944,11 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
         if let Some((ref arena, _)) = vm.main_arena {
             stats.add(&arena.stats());
         }
-        if let Some((ref arena, _)) = vm.suffix_arena {
-            stats.add(&arena.stats());
+        if let Some(arenas) = &vm.auxiliary_arenas {
+            if let Some((arena, _)) = &arenas.suffix_arena {
+                stats.add(&arena.stats());
+            }
+            stats.add(&arenas.cidr_trie.arena().stats());
         }
         for mc in &vm.multi_condition_nfas {
             stats.add(&mc.primary_arena.stats());
@@ -1082,6 +1129,14 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
                 (arena, start)
             });
 
+        let cidr_trie = mutable.cidr_trie.borrow();
+        let auxiliary_arenas = (suffix_arena.is_some() || !cidr_trie.is_empty()).then(|| {
+            Box::new(FrozenAuxiliaryArenas {
+                suffix_arena,
+                cidr_trie: cidr_trie.to_frozen(),
+            })
+        });
+
         FrozenValueMatcher {
             singleton_match,
             singleton_transition,
@@ -1091,7 +1146,7 @@ impl<X: Clone + Eq + Hash + Send + Sync> ThreadSafeCoreMatcher<X> {
             main_arena,
             main_arena_is_nfa,
             lazy_dfa,
-            suffix_arena,
+            auxiliary_arenas,
         }
     }
 

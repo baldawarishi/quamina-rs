@@ -12,8 +12,12 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - Synced Go upstream through e824611
 
 ### Fixed
+- IPv6 CIDR rules match equivalent event addresses, including compressed and uppercase forms (#286)
 - An event number like `1.`, `1.e2`, `1e+` or `23z` fails with `QuaminaError::InvalidJson` (ported from Go 3655ec9)
 - `[">", 0, "<", 100]` does not match `0`. Some ranges with `>` matched the lower bound (#285)
+- Fixed false matches for exact values added after another matcher on the same field (#317)
+- Cloning and rebuilding preserve live patterns after a deletion under a tight arena budget
+- A rejected arena merge restores the buffer capacity it consumed
 
 ## [0.8.1] — 2026-12-05
 
