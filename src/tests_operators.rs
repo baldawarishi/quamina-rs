@@ -82,6 +82,18 @@ fn test_suffix() {
     assert_no_match!(q, r#"{"file": "photo.png"}"#);
 }
 
+#[test]
+fn test_suffix_ignores_encoded_numbers() {
+    let mut q = Quamina::new();
+    q.add_pattern("suffix", r#"{"x": [{"suffix": "z"}]}"#)
+        .unwrap();
+    q.add_pattern("number", r#"{"x": [73361]}"#).unwrap();
+
+    // The Q-number of 73361 ends with the bytes `z"`.
+    assert_matches!(q, r#"{"x": 73361}"#, vec!["number"]);
+    assert_matches!(q, r#"{"x": "abz"}"#, vec!["suffix"]);
+}
+
 // ============================================================================
 // Wildcard Operator Tests
 // ============================================================================

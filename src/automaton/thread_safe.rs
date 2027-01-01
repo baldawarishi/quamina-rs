@@ -474,7 +474,7 @@ impl<X: Clone + Eq + Hash> FrozenValueMatcher<X> {
             }
 
             if let Some(arenas) = &self.auxiliary_arenas {
-                self.collect_auxiliary_transitions(arenas, value_to_match, bufs, &mut result);
+                self.collect_auxiliary_transitions(arenas, value, bufs, &mut result);
             }
         }
 

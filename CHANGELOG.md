@@ -18,6 +18,7 @@ Style inspired by [ripgrep's CHANGELOG](https://github.com/BurntSushi/ripgrep/bl
 - Fixed false matches for exact values added after another matcher on the same field (#317)
 - Cloning and rebuilding preserve live patterns after a deletion under a tight arena budget
 - A rejected arena merge restores the buffer capacity it consumed
+- `suffix` no longer matches JSON numbers (#321)
 
 ## [0.8.1] — 2026-12-05
 
