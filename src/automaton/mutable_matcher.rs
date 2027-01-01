@@ -13,13 +13,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::arena::{
     ArenaInsertRollback, ClosureScratch, NfaBuffers as ArenaNfaBuffers, StateArena, StateId,
-    append_merge_arena_nfas, check_byte_budget, clone_arena_subset, insert_string, insert_suffix,
-    make_anything_but_arena_fa, make_cidr_arena_fa, make_monocase_arena_fa,
+    append_merge_arena_nfas, check_byte_budget, clone_arena_subset, insert_prefix_path,
+    insert_string, make_anything_but_arena_fa, make_monocase_arena_fa,
     make_numeric_greater_arena_fa, make_numeric_less_arena_fa, make_numeric_range_arena_fa,
     make_prefix_arena_fa, make_shellstyle_arena_fa, make_string_arena_fa, make_suffix_dfa,
     make_wildcard_arena_fa, merge_start_states, traverse_arena_dfa, traverse_arena_dfa_backward,
     traverse_arena_nfa,
 };
+use super::cidr::CidrTrie;
 use super::small_table::{FieldMatcher, NfaBuffers, TL_MATCH_BUFS};
 use super::thread_safe::{FrozenCache, FrozenFieldMatcher, FrozenValueMatcher};
 use crate::regexp::make_regexp_nfa_arena_within;
@@ -325,6 +326,7 @@ pub struct MutableValueMatcher<X: Clone + Eq + std::hash::Hash> {
     /// Separate DFA trie for suffix patterns, traversed backward (right-to-left).
     /// Contains reversed suffix bytes; uses traverse_arena_dfa_backward at match time.
     pub(crate) suffix_arena: RefCell<Option<(StateArena, StateId)>>,
+    pub(crate) cidr_trie: RefCell<CidrTrie>,
     /// Reused scratch for the epsilon-closure pass run on each pattern add, so its
     /// buffers are grown once and reused rather than reallocated per add.
     pub(crate) closure_scratch: RefCell<ClosureScratch>,
@@ -377,6 +379,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
             main_arena_is_nfa: RefCell::new(false),
             main_arena_shared_len: Cell::new(0),
             suffix_arena: RefCell::new(None),
+            cidr_trie: RefCell::default(),
             closure_scratch: RefCell::new(ClosureScratch::new()),
             frozen: FrozenCache::default(),
         }
@@ -626,7 +629,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
     ///
     /// This is the single entry point for all non-string pattern types
     /// (prefix, shellstyle, wildcard, anything-but, monocase, regexp,
-    /// numeric-range, CIDR). It:
+    /// numeric-range). It:
     ///   1. Consumes the singleton (if any) into an arena
     ///   2. Merges the singleton arena with the new arena
     ///   3. Merges the result into main_arena (with budget check)
@@ -823,10 +826,11 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let singleton = self.singleton_match.borrow();
         let singleton_trans = self.singleton_transition.borrow();
 
-        // Check if virgin state (no singleton, no main_arena, no suffix_arena)
+        // Check if virgin state (no singleton and no arena of any kind)
         let is_virgin = singleton.is_none()
             && self.main_arena.borrow().is_none()
-            && self.suffix_arena.borrow().is_none();
+            && self.suffix_arena.borrow().is_none()
+            && self.cidr_trie.borrow().is_empty();
 
         if is_virgin {
             // Virgin state - use singleton optimization
@@ -999,7 +1003,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let insert_rollback = {
             let mut suffix_arena = self.suffix_arena.borrow_mut();
             if let Some((ref mut arena, start)) = *suffix_arena {
-                Some(insert_suffix(
+                Some(insert_prefix_path(
                     arena,
                     start,
                     &reversed,
@@ -1225,18 +1229,28 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         self.merge_registered_with_singleton(registered, new_arena, new_start, budget, false)
     }
 
-    /// Add a CIDR pattern transition using automaton-based IP matching.
-    ///
-    /// Builds an arena-based FA that matches IP addresses in the specified CIDR range.
     fn add_cidr_transition(
         &self,
         cidr: &crate::json::CidrPattern,
         budget: usize,
     ) -> Result<Rc<MutableFieldMatcher<X>>, crate::QuaminaError> {
+        let main_snapshot = self.begin_direct_main_arena_insert();
+        if let Some(singleton) = self.take_singleton_as_arena() {
+            self.merge_taken_singleton_into_main(singleton, budget)?;
+        }
         let registered = self.new_registered_transition();
 
-        let (new_arena, new_start) = make_cidr_arena_fa(cidr, registered.next_arc.clone());
-        self.merge_registered_with_singleton(registered, new_arena, new_start, budget, true)
+        let mut trie = self.cidr_trie.borrow_mut();
+        if let Err(err) = trie.insert(cidr, registered.next_arc, budget) {
+            self.rollback_direct_main_arena_insert(
+                main_snapshot,
+                Some(registered.transition_key),
+                Vec::new(),
+            );
+            return Err(err);
+        }
+
+        Ok(registered.next_fm)
     }
 
     /// Transition on a value during matching
@@ -1263,7 +1277,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         let mut result = Vec::new();
 
         // Singleton coexisting with multi-condition NFAs — emit the singleton
-        // transition here, but skip main/suffix arenas (which are empty in that mode).
+        // transition here, but skip the arenas (which are empty in that mode).
         let has_singleton = if let Some(ref singleton_val) = *self.singleton_match.borrow() {
             if singleton_val == value
                 && let Some(ref trans) = *self.singleton_transition.borrow()
@@ -1305,7 +1319,7 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
         Some(crate::numbits::q_num_stack(n))
     }
 
-    /// Run main_arena (NFA or DFA) and suffix_arena (backward DFA), pushing each
+    /// Run main_arena (NFA or DFA), suffix_arena (backward DFA) and cidr_trie, pushing each
     /// matched field-matcher into `result`.
     fn collect_arena_transitions(
         &self,
@@ -1338,6 +1352,17 @@ impl<X: Clone + Eq + std::hash::Hash> MutableValueMatcher<X> {
                 if let Some(mutable_fm) = transition_map.get(&(ptr as *const FieldMatcher)) {
                     result.push(mutable_fm.clone());
                 }
+            }
+        }
+
+        let mut arena_bufs = self.arena_bufs.borrow_mut();
+        arena_bufs.transitions.clear();
+        self.cidr_trie
+            .borrow()
+            .collect_transitions(value_to_match, &mut arena_bufs.transitions);
+        for &ptr in &arena_bufs.transitions {
+            if let Some(mutable_fm) = transition_map.get(&(ptr as *const FieldMatcher)) {
+                result.push(mutable_fm.clone());
             }
         }
     }
@@ -2318,9 +2343,30 @@ mod tests {
         assert!(!results.is_empty());
     }
 
-    // MIRI SKIP RATIONALE: CIDR /24 pattern construction + 4 IP traversals takes ~46s under
-    // Miri. Coverage: test_cidr_arena_fa_ipv4_exact and test_cidr_arena_fa_ipv4_range
-    // exercise the same arena CIDR construction/matching at the arena level.
+    #[test]
+    fn test_failed_first_cidr_restores_singleton() {
+        let vm = MutableValueMatcher::<usize>::new();
+        let exact = vm
+            .add_transition(&Matcher::Exact("\"10.0.0.1\"".to_string()), 0)
+            .unwrap();
+        let cidr = Matcher::Cidr(crate::json::CidrPattern::parse("::1/128").unwrap());
+
+        // The exact's short chain fits, but the CIDR trie exceeds the cap.
+        assert!(vm.add_transition(&cidr, 4_000).is_err());
+        assert!(vm.cidr_trie.borrow().is_empty());
+        assert!(vm.main_arena.borrow().is_none());
+        assert!(vm.transition_map.borrow().is_empty());
+
+        let found = vm.transition_on(&qv(b"10.0.0.1"), false, &mut NfaBuffers::new());
+        assert_eq!(found.len(), 1);
+        assert!(Rc::ptr_eq(&found[0], &exact));
+        assert!(
+            vm.transition_on(&qv(b"::1"), false, &mut NfaBuffers::new())
+                .is_empty()
+        );
+    }
+
+    // MIRI SKIP RATIONALE: the unit tests in the cidr module build and walk the same trie.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_arena_migration_cidr_v4() {

@@ -15,6 +15,7 @@
 
 #[doc(hidden)] // pub for benchmarks only
 pub mod arena;
+mod cidr;
 mod mutable_matcher;
 mod small_table;
 pub(crate) mod sparse_set;
